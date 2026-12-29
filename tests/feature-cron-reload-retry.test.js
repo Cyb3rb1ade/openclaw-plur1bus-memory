@@ -1,3 +1,7 @@
+import { writeFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { join } from "node:path";
+import { makeTempDir } from "./helpers/temp-dir.js";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { spawnSync } from "node:child_process";
@@ -141,4 +145,24 @@ test("a recovered default CLI invocation emits only NO_REPLY and no deliverable 
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "NO_REPLY\n");
   assert.equal(result.stderr, "");
+});
+
+test("failed review runner keeps both output streams silent on SDK, RPC and review errors", () => {
+  const runner = new URL("../scripts/run-feature-cron.mjs", import.meta.url);
+  for (const mode of ["sdk", "rpc", "denied"]) {
+    const root = makeTempDir("review-runner-");
+    if (mode !== "sdk") {
+      writeFileSync(join(root, "package.json"), JSON.stringify({ name: "openclaw", type: "module",
+        exports: { "./plugin-sdk/gateway-runtime": "./sdk.js" } }));
+      writeFileSync(join(root, "openclaw"), "", { mode: 0o700 });
+      writeFileSync(join(root, "sdk.js"), mode === "rpc"
+        ? 'export function callGatewayFromCli() { throw new Error("private RPC failure"); }'
+        : 'export function callGatewayFromCli() { return { reply: { text: "private", reviewRun: { ok: false } } }; }');
+    }
+    const result = spawnSync(process.execPath, [fileURLToPath(runner), "--agent", "main", "--feature", "morning-review"],
+      { env: { ...process.env, PATH: root }, encoding: "utf8", timeout: 10000 });
+    assert.equal(result.status, 1);
+    assert.equal(result.stderr, "");
+    assert.equal(result.stdout, "NO_REPLY\n");
+  }
 });

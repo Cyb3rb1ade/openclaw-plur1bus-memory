@@ -36,6 +36,7 @@ const row = (id, seed) => ({
   status: "active",
 });
 
+const FIRST = "00000000-0000-4000-8000-000000000001", SECOND = "00000000-0000-4000-8000-000000000002";
 describe("db-adapter: rows written through MemoryDB after the adapter opened its table", () => {
   const dir = makeTempDir("plur1bus-adapter-cross-handle-");
   const handles = [];
@@ -48,20 +49,20 @@ describe("db-adapter: rows written through MemoryDB after the adapter opened its
     const writer = new MemoryDB(join(dir, AGENT), DIM);
     handles.push(writer);
     await writer.init();
-    await writer.store(row("first", 1));
+    await writer.store(row(FIRST, 1));
 
     const adapter = createDbAdapter({ basePath: dir, logger: {} });
     const before = await adapter.findRecentUnclassified(AGENT);
-    assert.deepEqual(before.map((c) => c.id), ["first"]);
+    assert.deepEqual(before.map((c) => c.id), [FIRST]);
 
     // Der Adapter hat beim Öffnen Spalten ergänzt. Im Betrieb kennt der
     // Capture-Schreiber sie längst; ein frisch geöffneter Schreiber bildet das ab.
     const capture = new MemoryDB(join(dir, AGENT), DIM);
     handles.push(capture);
     await capture.init();
-    await capture.store(row("second", 2));
+    await capture.store(row(SECOND, 2));
     const afterScan = await adapter.findRecentUnclassified(AGENT);
-    assert.deepEqual(afterScan.map((c) => c.id).sort(), ["first", "second"],
+    assert.deepEqual(afterScan.map((c) => c.id).sort(), [FIRST, SECOND],
       "the cached adapter table must not stay on the version it was opened with");
   });
 });

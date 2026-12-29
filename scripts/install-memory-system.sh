@@ -11,7 +11,7 @@
 #   ./install-memory-system.sh --dry-run <ziel>         # Vorschau ohne Änderungen
 #   ./install-memory-system.sh --update-plugin-only <ziel>  # Nur Plugin aktualisieren; Memory/Embeddings/Provider bleiben erhalten
 #   ./install-memory-system.sh --rollback <ziel>        # Letzten Snapshot wiederherstellen
-#   ./install-memory-system.sh --legacy-host-cron <ziel> # Legacy-User-Crontab-Jobs explizit einrichten
+#   ./install-memory-system.sh --legacy-host-cron <ziel> # Legacy-User-Crontab-Job für GC explizit einrichten
 #
 # Ohne Ziel-Argument: sucht automatisch nach lokalen OpenClaw-Installationen
 # (prüft ~/.openclaw, /root/.openclaw, /home/*/.openclaw, /opt/, /srv/ etc.)
@@ -29,7 +29,7 @@
 # Voraussetzungen (Quellinstanz):
 #   - Node.js (für jq-ähnliche JSON-Operationen via node)
 #   - rsync (für Dateiübertragung)
-#   - ssh/scp (bei Remote-Ziel)
+#   - ssh (bei Remote-Ziel)
 #   - python3 (für Versions-Anzeige im Auswahlmenü)
 #   - Bash 4 oder neuer (assoziative Arrays, mapfile); macOS bringt nur Bash 3.2 mit
 
@@ -50,9 +50,8 @@ STOCK_SRC="$SOURCE_DIR/extensions/memory-lancedb-stock"
 DOC_FILES=("README.md" "CHANGELOG.md" "how-to-memory.md" "how-to-memory-perfect.md" "HOW-TO-OBSIDIAN.md" "HOW-TO-UPDATE.md")
 GC_SCRIPT="$SOURCE_DIR/scripts/memory-gc.mjs"
 MIN_OPENCLAW_VERSION="2026.5.10-beta.5"
-# Ab dieser Version (inkl. Betas) führt OpenClaw das STRICT-State-Schema v2
-# (cron_jobs mit schedule_identity + kanonischem job_json).
-STATE_SCHEMA_V2_MIN_VERSION="2026.7.2-beta.1"
+PLUGIN_ID="memory-lancedb-namespaced"
+EXIT_PLUGIN_BLOCKED=3
 INSTALLER_CONFIG_HELPER="$SOURCE_DIR/scripts/lib/installer-config.mjs"
 AGENTS_PATCHER_HELPER="$SOURCE_DIR/scripts/lib/patch-agents-memory-instructions.mjs"
 INSTALL_LOG_FILE="plur1bus-install-log.jsonl"
@@ -81,13 +80,20 @@ Ziele:
 Optionen:
   --dry-run              Vorschau ohne Änderungen
   --update-plugin-only   Plugin-Dateien und Registry aktualisieren; Reminder nur bei ausdrücklicher Modellwahl ändern
-  --rollback             Letzten Snapshot wiederherstellen
+  --rollback             Letzten Snapshot wiederherstellen (Gateway vorher stoppen)
   --accept-defaults      Keine Prompts; Recommended/Full-Experience-Defaults verwenden
   --non-interactive      Alias für --accept-defaults
   --reminder-model MODE  jev, d1-2b, kev-4b, parser oder none (vorhandene Einstellung/Vorgabe)
   --accept-lfm-licence   LFM-Lizenz für d1-2B ausdrücklich akzeptieren (auch PLUR1BUS_ACCEPT_LFM_LICENSE=1)
-  --legacy-host-cron     Legacy-User-Crontab-Jobs für GC/KNOWLEDGE explizit einrichten
+  --legacy-host-cron     Legacy-User-Crontab-Job für GC explizit einrichten
   -h, --help             Diese Hilfe anzeigen
+
+Exit-Codes:
+  0  erfolgreich
+  1  abgebrochen, die Meldung nennt den Grund
+  2  ungültige Option oder mehr als ein Ziel
+  $EXIT_PLUGIN_BLOCKED  installiert, aber openclaw.json schließt PLUR1BUS aus (Grund und Befehl stehen in der Ausgabe)
+     Bei --update-plugin-only ist das nur eine Warnung mit Exit-Code 0.
 EOF
 }
 
@@ -217,21 +223,76 @@ prompt_input() {
     printf -v "$var_name" '%s' "$default_val"
     return 0
   fi
-  read -rp "  $prompt_text [$(display_default "$prompt_text" "$default_val")]: " val
+  read -rp "  $prompt_text [$(display_default "$prompt_text" "$default_val")]: " val || return 1
   val="${val:-$default_val}"
   printf -v "$var_name" '%s' "$val"
 }
 
+# Setzt OBSIDIAN_VAULT_PATH. Der erste Pfad ist die Vorgabe, bei mehreren gelten
+# auch ihre Nummern. Die Bridge löst einen relativen Pfad gegen ihr eigenes
+# Arbeitsverzeichnis auf, deshalb kommt keiner in die Config.
+prompt_vault_path() {
+  local prompt_text="$1"
+  shift
+  while true; do
+    prompt_input OBSIDIAN_VAULT_PATH "$prompt_text" "$1" || return 1
+    if (($# > 1)) && [[ "$OBSIDIAN_VAULT_PATH" =~ ^[1-9][0-9]{0,2}$ ]] && ((OBSIDIAN_VAULT_PATH <= $#)); then
+      OBSIDIAN_VAULT_PATH="${!OBSIDIAN_VAULT_PATH}"
+    fi
+    case "$OBSIDIAN_VAULT_PATH" in
+      "~/"*) OBSIDIAN_VAULT_PATH="$TARGET_HOME/${OBSIDIAN_VAULT_PATH#"~/"}" ;;
+    esac
+    # Ohne Rückfrage käme dieselbe Vorgabe immer wieder.
+    [[ "$OBSIDIAN_VAULT_PATH" != /* && "$NON_INTERACTIVE$DRY_RUN" == "00" ]] || return 0
+    warn "Bitte einen absoluten Pfad oder einen mit ~/ angeben$( (($# < 2)) || echo ", oder eine Nummer von 1 bis $#"): $OBSIDIAN_VAULT_PATH"
+  done
+}
+
 # ─── Remote/Lokal-Abstraktion ─────────────────────────────────────────────────
+
+# Quotiert einen Wert für einen Befehl von run_target. Pfade aus der Config
+# dürfen Leerzeichen und Apostrophe enthalten.
+q() {
+  printf '%q' "$1"
+}
+
+# Gibt einen Wert als JSON-String aus, für erzeugten JavaScript-Code.
+json_string() {
+  jq -nc --arg value "$1" '$value'
+}
 
 # Führt einen Befehl auf dem Ziel aus (lokal oder remote)
 run_target() {
   if [[ "$IS_REMOTE" == "1" ]]; then
-    ssh "$SSH_HOST" "$@"
+    ssh "$SSH_HOST" "$REMOTE_ENV$1"
   else
     bash -c "$1"
   fi
 }
+
+# Angefangene Dateien auf dem Ziel. Hört der Installer vorzeitig auf, auch mit
+# Strg-C, löscht er sie. Fertige Dateien tragen da längst ihren endgültigen Namen.
+UNFINISHED_FILES=()
+remove_unfinished_files() {
+  local status=$? path
+  trap '' INT TERM HUP
+  for path in ${UNFINISHED_FILES[@]+"${UNFINISHED_FILES[@]}"}; do
+    run_target "rm -f -- $(q "$path")" </dev/null || warn "Bitte löschen: $path"
+  done
+  exit "$status"
+}
+trap remove_unfinished_files EXIT
+interrupted() {
+  echo >&2
+  error "Der Installer wurde unterbrochen. Starte ihn erneut, wenn er fertig werden soll."
+  exit "$1"
+}
+exit_on_signals() {
+  trap 'interrupted 130' INT
+  trap 'interrupted 143' TERM
+  trap 'interrupted 129' HUP
+}
+exit_on_signals
 
 # Kopiert eine Datei/Verzeichnis zum Ziel
 copy_to_target() {
@@ -241,26 +302,40 @@ copy_to_target() {
     return 0
   fi
   if [[ "$IS_REMOTE" == "1" ]]; then
-    rsync -a --delete "$src" "${SSH_HOST}:${dest}"
+    # Vor Version 3.2.4 zerlegt die entfernte Shell den Pfad, danach quotiert
+    # rsync selbst. Mit -s kommt er in jeder Fassung unverändert an. Andere
+    # rsync-Programme kennen -s nicht immer, deshalb nur, wo es nötig ist.
+    if [[ "$(q "$dest")" == "$dest" ]]; then
+      rsync -a --delete "$src" "${SSH_HOST}:${dest}"
+    else
+      rsync -a -s --delete "$src" "${SSH_HOST}:${dest}"
+    fi
   else
     rsync -a --delete "$src" "$dest"
   fi
 }
 
-# Schreibt Text in eine Datei auf dem Ziel (via heredoc)
+# Schreibt Text mit Zeilenende in eine Datei auf dem Ziel, ganz oder gar nicht:
+# Der neue Stand entsteht daneben und bekommt den Namen erst, wenn er vollständig
+# ist. Eine abgerissene Verbindung sieht auf dem Ziel wie das Ende der Eingabe
+# aus, deshalb zählt die Länge. Rechte und ein symbolischer Link bleiben.
 write_target_file() {
-  local path="$1" content="$2"
+  local path="$1" content="$2" size
   if [[ "$DRY_RUN" == "1" ]]; then
     dryrun "Schreibe nach '$path'"
     return 0
   fi
-  if [[ "$IS_REMOTE" == "1" ]]; then
-    local escaped_path
-    escaped_path=$(printf '%q' "$path")
-    ssh "$SSH_HOST" "cat > $escaped_path" <<< "$content"
-  else
-    printf '%s' "$content" > "$path"
-  fi
+  size=$(printf '%s\n' "$content" | wc -c)
+  printf '%s\n' "$content" | run_target "file=$(q "$path"); size=$((size)); "'
+    if [ -L "$file" ]; then file=$(readlink -f "$file") || exit 1; fi
+    tmp=$file.tmp.$$
+    trap "exit 1" HUP INT TERM
+    trap "rm -f -- \"\$tmp\"" EXIT
+    if [ -e "$file" ]; then cp -p "$file" "$tmp" || exit 1; fi
+    cat > "$tmp" && [ $(wc -c < "$tmp") -eq $size ] && mv -f "$tmp" "$file"
+  ' && return 0
+  error "$path konnte nicht geschrieben werden und ist unverändert."
+  return 1
 }
 
 # Hängt eine JSONL-Zeile oder Text sicher an eine Datei auf dem Ziel an.
@@ -283,10 +358,202 @@ append_target_file() {
 read_target_file() {
   local path="$1"
   if [[ "$IS_REMOTE" == "1" ]]; then
-    ssh "$SSH_HOST" "cat '$path' 2>/dev/null || echo ''"
+    ssh "$SSH_HOST" "cat $(q "$path") 2>/dev/null || echo ''"
   else
     cat "$path" 2>/dev/null || echo ""
   fi
+}
+
+# Meint dieselbe Datei oder denselben Ordner auf dem Ziel, auch über Symlinks.
+same_target_path() {
+  [[ "$1" == "$2" ]] || run_target "[ $(q "$1") -ef $(q "$2") ]" </dev/null 2>/dev/null
+}
+
+# openclaw für die Instanz des Ziels, nicht für die in der Umgebung des Aufrufers.
+target_openclaw_env() {
+  printf 'OPENCLAW_STATE_DIR=%q OPENCLAW_CONFIG_PATH=%q' "$TARGET_DIR" "$TARGET_CONFIG"
+}
+
+# Pfade der Config, die OpenClaw erst mit HOME auflösen kann.
+config_needs_home() {
+  run_target "cat $(q "$TARGET_CONFIG")" 2>/dev/null | jq -e --arg id "$PLUGIN_ID" '
+    [(.agents? | .. | objects | .workspace?), (.env? | .. | strings),
+     (.plugins?.entries?[$id]?.config? | .baseDbPath?, (.obsidianBridge?.workspaces?[]?.path?))]
+    | any(.[]; type == "string" and test("^\\s*~(/|$)|\\$\\{HOME\\}"))' >/dev/null 2>&1
+}
+
+# Bestimmt HOME für das Ziel. Gehört es einem anderen Benutzer, läuft der
+# Installer als dieser Benutzer weiter: Sonst gehörten openclaw.json und die
+# Speicherordner danach dem Aufrufer, und der Gateway könnte sie nicht nutzen.
+resolve_target_account() {
+  local probe uid caller owner owner_home owner_match home_match caller_home other
+  probe=$(run_target "
+    dir=$(q "$TARGET_DIR")
+    set -- \$(ls -ldn \"\$dir\" 2>/dev/null); uid=\$3
+    set -- \$(ls -ld \"\$dir\" 2>/dev/null); name=\$3
+    home=
+    case \$name in *[!A-Za-z0-9._-]*) ;; [A-Za-z_]*) eval \"home=~\$name\" ;; esac
+    case \$home in /*) ;; *) home= ;; esac
+    own=no; mine=no
+    [ -n \"\$home\" ] && [ \"\$home/.openclaw\" -ef \"\$dir\" ] && own=yes
+    [ \"\$HOME/.openclaw\" -ef \"\$dir\" ] && mine=yes
+    [ \"\${OPENCLAW_STATE_DIR:-/dev/null}\" -ef \"\$dir\" ] && mine=yes
+    [ \"\${OPENCLAW_HOME:-/dev/null}/.openclaw\" -ef \"\$dir\" ] && mine=yes
+    [ -d \"\$home\" ] || home=
+    printf '%s\n' \"\$uid\" \"\$(id -u)\" \"\$name\" \"\$home\" \$own \$mine \"\$HOME\"
+  " </dev/null) || return 0
+  { read -r uid; read -r caller; read -r owner; IFS= read -r owner_home; read -r owner_match; read -r home_match; IFS= read -r caller_home || true; } <<< "$probe"
+  TARGET_HOME="$caller_home"
+  # Einen fehlenden Ordner melden die Prüfungen danach.
+  [[ -n "$uid" ]] || return 0
+
+  if [[ "$uid" == "$caller" ]]; then
+    [[ "$home_match" == "no" ]] || return 0
+    other="$caller_home"
+  else
+    other="$owner_home"
+  fi
+  if [[ "$owner_match" == "yes" ]]; then
+    TARGET_HOME="$owner_home"
+  elif [[ "$TARGET_DIR" == */.openclaw ]]; then
+    TARGET_HOME="${TARGET_DIR%/.openclaw}"
+    [[ -n "$TARGET_HOME" ]] || TARGET_HOME=/
+    if [[ -n "$other" && "$other" != "$TARGET_HOME" ]] && config_needs_home; then
+      error "Das HOME des Gateways ist nicht eindeutig: $TARGET_HOME oder $other. openclaw.json nennt Pfade mit ~ oder \${HOME}."
+      if [[ "$uid" == "$caller" && "$IS_REMOTE" == "0" ]]; then
+        error "Starte den Installer mit HOME=$(q "$TARGET_HOME") oder, falls $other gilt, mit OPENCLAW_STATE_DIR=$(q "$TARGET_DIR"). Es wurde nichts geändert."
+      else
+        error "Trage dort absolute Pfade ein und starte den Installer erneut. Es wurde nichts geändert."
+      fi
+      exit 1
+    fi
+  else
+    TARGET_HOME="$other"
+  fi
+
+  if [[ "$uid" == "$caller" ]]; then
+    [[ "$TARGET_HOME" != "$caller_home" ]] || return 0
+    info "HOME des Ziels: $TARGET_HOME"
+    if [[ "$IS_REMOTE" == "1" ]]; then
+      REMOTE_ENV="unset OPENCLAW_HOME OPENCLAW_STATE_DIR OPENCLAW_CONFIG_PATH OPENCLAW_WORKSPACE_DIR OPENCLAW_PROFILE; export HOME=$(q "$TARGET_HOME"); "
+    else
+      export HOME="$TARGET_HOME"
+      unset OPENCLAW_HOME OPENCLAW_STATE_DIR OPENCLAW_CONFIG_PATH OPENCLAW_WORKSPACE_DIR OPENCLAW_PROFILE
+    fi
+    return 0
+  fi
+
+  if [[ "$IS_REMOTE" == "1" || "$caller" != "0" || -z "$TARGET_HOME" || ! "$owner" =~ ^[A-Za-z_] ]] || ! command -v runuser >/dev/null 2>&1; then
+    error "$TARGET_DIR gehört dem Benutzer $owner (UID $uid), der Installer läuft auf dem Ziel mit UID $caller."
+    error "Starte ihn als $owner. Es wurde nichts geändert."
+    exit 1
+  fi
+  if [[ -e "$TARGET_CONFIG" ]] && ! runuser -u "$owner" -- test -r "$TARGET_CONFIG" -a -w "$TARGET_CONFIG"; then
+    error "$owner kann $TARGET_CONFIG nicht lesen und schreiben, etwa nach einer früheren Installation als root."
+    error "Behebe das mit: chown -R $(q "$owner") $(q "$TARGET_DIR"). Es wurde nichts geändert."
+    exit 1
+  fi
+  local needed readable=1
+  for needed in "$SCRIPT_DIR/${BASH_SOURCE[0]##*/}" "$INSTALLER_CONFIG_HELPER" "$PLUGIN_SRC" "$STOCK_SRC"; do
+    [[ ! -e "$needed" ]] || runuser -u "$owner" -- test -r "$needed" || readable=0
+  done
+  if [[ "$readable" == "0" ]]; then
+    error "$TARGET_DIR gehört $owner. Der Installer muss mit diesem Benutzer laufen, der $SOURCE_DIR aber nicht lesen kann."
+    error "Lege die Installationsquelle an einen für $owner lesbaren Ort und starte den Installer von dort. Es wurde nichts geändert."
+    exit 1
+  fi
+  info "$TARGET_DIR gehört $owner. Der Installer läuft als $owner weiter."
+  cd /
+  exec runuser -u "$owner" -- env -i PATH="$PATH" HOME="$TARGET_HOME" USER="$owner" LOGNAME="$owner" \
+    TERM="${TERM:-dumb}" LANG="${LANG:-C.UTF-8}" XDG_RUNTIME_DIR="/run/user/$uid" \
+    PLUR1BUS_ACCEPT_LFM_LICENSE="$ACCEPT_LFM_LICENSE" \
+    PLUR1BUS_ACCEPT_NONCOMMERCIAL_LICENSE="${PLUR1BUS_ACCEPT_NONCOMMERCIAL_LICENSE:-0}" \
+    bash "$SCRIPT_DIR/${BASH_SOURCE[0]##*/}" ${OPTIONS[@]+"${OPTIONS[@]}"} "$TARGET_DIR"
+}
+
+# Prüft, ob die Ziel-Config genau ein striktes JSON-Objekt ist. OpenClaw liest
+# auch JSON5, jq nicht. Ohne diese Prüfung gälte eine bestehende Installation als neu.
+require_strict_target_config() {
+  local quoted_config
+  printf -v quoted_config '%q' "$TARGET_CONFIG"
+  if ! run_target "cat $quoted_config" | jq -es 'length == 1 and (.[0] | type == "object")' >/dev/null 2>&1; then
+    error "$TARGET_CONFIG ist kein striktes JSON. Der Installer kann Kommentare, überzählige Kommas und Schlüssel ohne Anführungszeichen nicht erhalten."
+    error "Entferne sie und starte den Installer erneut. Es wurde nichts geändert."
+    return 1
+  fi
+  if ! run_target "jq -e . $quoted_config >/dev/null" 2>/dev/null; then
+    error "jq fehlt auf dem Ziel oder kann $TARGET_CONFIG nicht lesen. Es wurde nichts geändert."
+    return 1
+  fi
+  # Schlüssel neben einem $include überdecken dessen Inhalt. Der Installer sieht
+  # ihn nicht und würde die vorhandenen Werte durch Vorgaben ersetzen.
+  local included
+  included=$(run_target "cat $quoted_config" | jq -r --arg id "$PLUGIN_ID" '
+    def part($name; $value): if ($value | [.. | objects | has("$include")] | any) then $name else empty end;
+    [(if has("$include") then "oberste Ebene" else empty end),
+     (.plugins? | objects
+       | (if has("$include") then "plugins" else empty end),
+         part("plugins.slots"; .slots?),
+         (.entries? | objects
+           | (if has("$include") then "plugins.entries" else empty end),
+             part("plugins.entries." + $id; .[$id]?),
+             part("plugins.entries.active-memory"; .["active-memory"]?))),
+     part("agents"; .agents?)]
+    | join(", ")')
+  if [[ -n "$included" ]]; then
+    error "$TARGET_CONFIG bindet Teile per \$include ein ($included). Der Installer kann sie nicht lesen und würde sie überdecken."
+    error "Trage diese Teile direkt ein oder nutze --update-plugin-only. Es wurde nichts geändert."
+    return 1
+  fi
+}
+
+# Nennt den Grund, aus dem OpenClaw das Plugin mit dieser Config nicht lädt, und
+# den Befehl dagegen. Leer, wenn nichts im Weg steht.
+plugin_blocker() {
+  run_target "cat $(q "$TARGET_CONFIG")" 2>/dev/null | jq -r --arg id "$PLUGIN_ID" '
+    def text: if type == "string" then gsub("^\\s+|\\s+$"; "") else "" end;
+    (.plugins? // {}) as $plugins
+    | if [., $plugins, ($plugins.slots? // {}), ($plugins.entries? // {})] | any(has("$include"))
+        then "Der Ladezustand ist wegen $include nicht prüfbar. Prüfe ihn mit: openclaw plugins inspect " + $id
+      elif $plugins.enabled == false
+        then "Plugins sind abgeschaltet. Einschalten: openclaw config set plugins.enabled true"
+      elif any($plugins.deny[]?; text == $id)
+        then "plugins.deny sperrt " + $id + ". Entferne den Eintrag."
+      elif (($plugins.allow? // []) | length > 0 and all(.[]; text != $id))
+        then "plugins.allow enthält " + $id + " nicht. Ergänze den Eintrag."
+      elif $plugins.entries[$id]?.enabled == false
+        then "Der Plugin-Eintrag ist abgeschaltet. Einschalten: openclaw config set plugins.entries." + $id + ".enabled true"
+      elif ($plugins.slots?.memory? | text) != $id
+        then "plugins.slots.memory steht auf \"" + (($plugins.slots?.memory? | text) | if . == "" then "memory-core" else . end)
+          + "\". OpenClaw lädt nur dieses Speicher-Plugin. Umstellen: openclaw config set plugins.slots.memory " + $id
+      else empty end' || echo "Der Ladezustand ist aus $TARGET_CONFIG nicht lesbar. Prüfe ihn mit: openclaw plugins inspect $PLUGIN_ID"
+}
+
+# Bis 7.29.3 legte der Installer plugins.allow selbst an und sperrte damit alle
+# übrigen mitgelieferten Plugins. Eine gewollte Liste sieht genauso aus.
+warn_installer_allowlist() {
+  if run_target "cat $(q "$TARGET_CONFIG")" 2>/dev/null | jq -e --arg id "$PLUGIN_ID" '
+      .plugins.allow | length > 0 and all(.[]; . == $id or . == "active-memory")' >/dev/null 2>&1; then
+    warn "plugins.allow lässt nur PLUR1BUS und active-memory zu. OpenClaw sperrt damit alle anderen Plugins, auch mitgelieferte wie browser."
+    warn "Stammt die Liste von einem früheren Installer, entferne sie: openclaw config unset plugins.allow"
+  fi
+}
+
+# Ersetzt openclaw.json auf dem Ziel. Eine Ausgabe, die keine Config ist, etwa
+# eine leere, bleibt draußen.
+write_target_config() {
+  if ! jq -e 'type == "object"' <<< "$1" >/dev/null 2>&1; then
+    error "$TARGET_CONFIG konnte nicht geändert werden und ist unverändert."
+    return 1
+  fi
+  write_target_file "$TARGET_CONFIG" "$1"
+}
+
+# Schreibt die lokale Config neu. Argumente: jq-Optionen und Filter, ohne Datei.
+patch_local_config() {
+  local config
+  config=$(jq "$@" "$TARGET_CONFIG") || config=""
+  write_target_config "$config"
 }
 
 # Aktualisiert die OpenClaw-Plugin-Registry, damit Versionsanzeigen nicht aus
@@ -300,7 +567,7 @@ refresh_plugin_registry() {
     warn "openclaw CLI nicht gefunden — Plugin-Registry nicht aktualisiert"
     return 0
   fi
-  if run_target "openclaw plugins registry --refresh >/dev/null"; then
+  if run_target "$(target_openclaw_env) openclaw plugins registry --refresh >/dev/null"; then
     ok "OpenClaw Plugin-Registry aktualisiert"
   else
     warn "OpenClaw Plugin-Registry konnte nicht aktualisiert werden"
@@ -390,6 +657,11 @@ select_reminder_model() {
       warn "Für das Ziel gibt es kein passendes llama.cpp-Paket. Lokale Modelle werden nicht angeboten."
     fi
     info "  4) Nur Zeitparser – keine Erkennung per Modell."
+    if run_target "jq -e '.plugins.entries[\"memory-lancedb-namespaced\"].config.reminders.decider | strings' $quoted_config >/dev/null" 2>/dev/null; then
+      info "  5) Bisherige Einstellung behalten."
+      choices+=(5)
+      default_choice=5
+    fi
     if ! prompt_choice selection "Reminder-Erkennung" "$default_choice" "${choices[@]}"; then
       REMINDER_MODEL=none
       return 0
@@ -399,6 +671,7 @@ select_reminder_model() {
       2) REMINDER_MODEL=d1-2b ;;
       3) REMINDER_MODEL=kev-4b ;;
       4) REMINDER_MODEL=parser ;;
+      5) REMINDER_MODEL=none ;;
     esac
   fi
 
@@ -436,20 +709,16 @@ patch_reminder_settings() {
 }
 
 update_reminder_settings() {
-  local quoted_config settings
+  local quoted_config settings config
   printf -v quoted_config '%q' "$TARGET_CONFIG"
   settings=$(run_target "jq -e '.plugins.entries[\"memory-lancedb-namespaced\"].config | objects' $quoted_config" 2>/dev/null |
     jq '.reminders // {}' | patch_reminder_settings) || return 1
   # Die neuen Einstellungen kommen über stdin, damit Schlüssel nicht in
-  # Argumentlisten stehen. Die Zieldatei bleibt bei einem Schreibfehler erhalten.
-  run_target "
-    config=$quoted_config
-    tmp=\$(mktemp \"\$config.tmp.XXXXXX\") || exit 1
-    trap 'rm -f \"\$tmp\"' EXIT
-    jq --slurpfile reminders /dev/stdin '
+  # Argumentlisten stehen.
+  config=$(run_target "jq --slurpfile reminders /dev/stdin '
       .plugins.entries[\"memory-lancedb-namespaced\"].config.reminders = \$reminders[0]
-    ' \"\$config\" > \"\$tmp\" && mv \"\$tmp\" \"\$config\"
-  " <<< "$settings" >/dev/null 2>&1
+    ' $quoted_config" <<< "$settings" 2>/dev/null) || return 1
+  write_target_config "$config"
 }
 
 run_reminder_cli() {
@@ -472,7 +741,7 @@ check_reminder_cli_json() {
 }
 
 reminder_gateway_matches_target() {
-  local config
+  local config status cli daemon state
   printf -v config '%q' "$TARGET_CONFIG"
   run_target 'test -z "${OPENCLAW_GATEWAY_URL:-}"' >/dev/null 2>&1 || return 1
   if target_dotenv_has OPENCLAW_GATEWAY_URL; then return 1; fi
@@ -482,12 +751,13 @@ reminder_gateway_matches_target() {
     and (has(\"\$include\") | not) and ((.gateway // {}) | has(\"\$include\") | not)' $config" >/dev/null 2>&1 || return 1
   # Prüfe die vom CLI und Service tatsächlich aufgelösten Pfade. Erzwungene
   # Pfade würden auch einen Gateway für ein anderes Profil passend erscheinen lassen.
-  reminder_cli_json gateway status --json --no-probe |
-    jq -e --arg config "$TARGET_CONFIG" --arg state "$TARGET_DIR" '
-      .config.cli.path == $config and .config.daemon.path == $config
-      and .service.loaded == true and .service.targetRole != "diagnostic-only" and .portCli == null
-      and (.service.command.environment.OPENCLAW_STATE_DIR // $state) == $state
-    ' >/dev/null 2>&1
+  status=$(reminder_cli_json gateway status --json --no-probe) || return 1
+  jq -e '.service.loaded == true and .service.targetRole != "diagnostic-only" and .portCli == null' <<< "$status" >/dev/null 2>&1 || return 1
+  cli=$(jq -r '.config.cli.path // empty' <<< "$status")
+  daemon=$(jq -r '.config.daemon.path // empty' <<< "$status")
+  state=$(jq -r '.service.command.environment.OPENCLAW_STATE_DIR // empty' <<< "$status")
+  same_target_path "$cli" "$TARGET_CONFIG" && same_target_path "$daemon" "$TARGET_CONFIG" &&
+    same_target_path "${state:-$TARGET_DIR}" "$TARGET_DIR"
 }
 
 reminder_setup_failed() {
@@ -565,8 +835,10 @@ REMINDER_API_KEY=""
 ACCEPT_LFM_LICENSE=0
 [[ "${PLUR1BUS_ACCEPT_LFM_LICENSE:-0}" != "1" ]] || ACCEPT_LFM_LICENSE=1
 TARGET=""
+OPTIONS=()
 
 while (($#)); do
+  [[ "$1" != -* ]] || OPTIONS+=("$1")
   case "$1" in
     -h|--help)          usage; exit 0 ;;
     --dry-run)            DRY_RUN=1 ;;
@@ -577,11 +849,13 @@ while (($#)); do
     --accept-lfm-licence)  ACCEPT_LFM_LICENSE=1 ;;
     --reminder-model)
       case "${2:-}" in
-        jev|d1-2b|kev-4b|parser|none) REMINDER_MODEL="$2"; shift ;;
+        jev|d1-2b|kev-4b|parser|none) REMINDER_MODEL="$2"; OPTIONS+=("$2"); shift ;;
         *) error "--reminder-model erwartet jev, d1-2b, kev-4b, parser oder none."; exit 2 ;;
       esac ;;
-    --*)                  error "Unbekannte Option: $1"; usage; exit 2 ;;
-    *) TARGET="$1" ;;
+    -*)                   error "Unbekannte Option: $1"; usage; exit 2 ;;
+    *)
+      [[ -z "$TARGET" ]] || { error "Mehr als ein Ziel: $TARGET und $1"; usage; exit 2; }
+      TARGET="$1" ;;
   esac
   shift
 done
@@ -617,7 +891,7 @@ detect_local_installations() {
     for s in "${seen[@]}"; do [[ "$s" == "$abs" ]] && already=1 && break; done
     [[ "$already" == "0" ]] && seen+=("$abs")
   done
-  printf '%s\n' "${seen[@]}"
+  ((${#seen[@]} == 0)) || printf '%s\n' "${seen[@]}"
 }
 
 if [[ -z "$TARGET" ]]; then
@@ -689,7 +963,9 @@ fi
 
 IS_REMOTE=0
 SSH_HOST=""
+REMOTE_ENV=""
 TARGET_DIR=""
+TARGET_HOME=""
 
 if [[ "$TARGET" == *":"* ]]; then
   IS_REMOTE=1
@@ -717,8 +993,9 @@ fi
 [[ "$DRY_RUN" == "1" ]] && warn "DRY-RUN-Modus — keine Änderungen werden vorgenommen."
 [[ "$UPDATE_ONLY" == "1" ]] && info "UPDATE-PLUGIN-ONLY-Modus — Reminder-Änderungen nur bei ausdrücklicher Modellwahl."
 [[ "$ROLLBACK" == "1" ]] && warn "ROLLBACK-Modus — stellt letzten Snapshot wieder her."
-[[ "$LEGACY_HOST_CRON" == "1" ]] && warn "LEGACY-HOST-CRON-Modus — User-Crontab-Jobs werden explizit eingerichtet."
+[[ "$LEGACY_HOST_CRON" == "1" ]] && warn "LEGACY-HOST-CRON-Modus — User-Crontab-Job für GC wird explizit eingerichtet."
 echo
+resolve_target_account
 
 # ─── Rollback: Schnellpfad ────────────────────────────────────────────────────
 
@@ -726,7 +1003,7 @@ if [[ "$ROLLBACK" == "1" ]]; then
   step "Rollback"
 
   SNAPSHOT_DIR="$TARGET_DIR/memory/.snapshots"
-  LATEST_SNAP=$(run_target "ls -t '$SNAPSHOT_DIR'/*.tar.gz 2>/dev/null | head -1" 2>/dev/null || echo "")
+  LATEST_SNAP=$(run_target "ls -t $(q "$SNAPSHOT_DIR")/*.tar.gz 2>/dev/null | head -1" 2>/dev/null || echo "")
 
   if [[ -z "$LATEST_SNAP" ]]; then
     error "Kein Snapshot gefunden unter $SNAPSHOT_DIR"
@@ -735,34 +1012,189 @@ if [[ "$ROLLBACK" == "1" ]]; then
 
   info "Neuester Snapshot: $LATEST_SNAP"
 
-  # openclaw.json Backup wiederherstellen
-  LATEST_BAK=$(run_target "ls -t '${TARGET_DIR}/openclaw.json.bak.'* 2>/dev/null | head -1" 2>/dev/null || echo "")
-  if [[ -n "$LATEST_BAK" ]]; then
-    if [[ "$DRY_RUN" == "1" ]]; then
-      dryrun "cp '$LATEST_BAK' '$TARGET_DIR/openclaw.json'"
-    else
-      run_target "cp '$LATEST_BAK' '$TARGET_DIR/openclaw.json'"
-      ok "openclaw.json wiederhergestellt aus: $LATEST_BAK"
-    fi
-  else
-    warn "Kein openclaw.json-Backup gefunden — Config wird nicht zurückgesetzt."
+  # Zum Snapshot gehört die Sicherung mit demselben Zeitstempel. Bis 7.29.3 entstand
+  # sie erst später im selben Lauf und trägt den nächsten. Eine ältere stammt aus
+  # einem früheren Lauf. OpenClaw legt daneben eigene an (.bak.1 und weitere).
+  MATCHING_BAK=""
+  SNAP_STAMP=$(basename "$LATEST_SNAP" .tar.gz)
+  SNAP_STAMP="${SNAP_STAMP#lancedb-}"
+  if [[ "$SNAP_STAMP" =~ ^[0-9]{8}-[0-9]{6}$ ]]; then
+    while IFS= read -r backup; do
+      if [[ -n "$backup" && ! "${backup##*.bak.}" < "$SNAP_STAMP" ]]; then
+        MATCHING_BAK="$backup"
+        break
+      fi
+    done < <(run_target "ls $(q "$TARGET_CONFIG.bak.")[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9] 2>/dev/null | LC_ALL=C sort" </dev/null || true)
   fi
+  [[ -n "$MATCHING_BAK" ]] || warn "Zu diesem Snapshot gibt es keine Sicherung von openclaw.json. Die Config bleibt, wie sie ist."
 
-  # LanceDB wiederherstellen
+  # Snapshots eines Speichers außerhalb des Standardorts nennen ihn in einer
+  # Datei daneben. Alle anderen stammen aus memory/lancedb-namespaced.
+  STORE_PATH=$(read_target_file "${LATEST_SNAP%.tar.gz}.store")
+  [[ -n "$STORE_PATH" ]] || STORE_PATH="$TARGET_DIR/memory/lancedb-namespaced"
+  # Seit 7.29.5: die aktive Generation und die Ordner außerhalb des Speichers.
+  SNAP_CONTENT=$(read_target_file "${LATEST_SNAP%.tar.gz}.json")
+  [[ -n "$SNAP_CONTENT" ]] || SNAP_CONTENT='{}'
+  STORE_NAME=$(jq -r --arg name "$(basename "$STORE_PATH")" '.folder // $name' <<< "$SNAP_CONTENT")
+
   if [[ "$DRY_RUN" == "1" ]]; then
-    dryrun "tar -xzf '$LATEST_SNAP' -C '$TARGET_DIR/memory'"
+    [[ -z "$MATCHING_BAK" ]] || dryrun "cp '$MATCHING_BAK' '$TARGET_DIR/openclaw.json'"
+    dryrun "Würde '$LATEST_SNAP' daneben entpacken, spätere Löschungen erneut anwenden und gegen '$STORE_PATH' tauschen"
+    while IFS= read -r path; do
+      [[ -z "$path" ]] || dryrun "Würde ebenso '$path' zurückspielen"
+    done < <(jq -r '.places[]?.path' <<< "$SNAP_CONTENT")
   else
-    run_target "tar -xzf '$LATEST_SNAP' -C '$TARGET_DIR/memory'"
+    command -v jq &>/dev/null || { error "Voraussetzung fehlt: 'jq' nicht gefunden."; exit 1; }
+
+    # Ein laufender Gateway schreibt weiter in den alten Speicher.
+    GATEWAY_STATUS=$(reminder_cli_json gateway status --json --no-probe || true)
+    GATEWAY_DAEMON=$(jq -r '.config.daemon.path // empty' <<< "$GATEWAY_STATUS" 2>/dev/null || true)
+    GATEWAY_CLI=$(jq -r '.config.cli.path // empty' <<< "$GATEWAY_STATUS" 2>/dev/null || true)
+    DAEMON_MATCHES=0
+    CLI_MATCHES=0
+    [[ -z "$GATEWAY_DAEMON" ]] || ! same_target_path "$GATEWAY_DAEMON" "$TARGET_CONFIG" || DAEMON_MATCHES=1
+    [[ -z "$GATEWAY_CLI" ]] || ! same_target_path "$GATEWAY_CLI" "$TARGET_CONFIG" || CLI_MATCHES=1
+    if jq -e --arg daemon "$DAEMON_MATCHES" --arg cli "$CLI_MATCHES" '
+        ($daemon == "1" and .service.runtime.status == "running")
+        or ($cli == "1" and .port.status == "busy")' <<< "$GATEWAY_STATUS" >/dev/null 2>&1; then
+      error "Der Gateway dieser Installation läuft. Stoppe ihn (systemctl --user stop openclaw-gateway.service) und starte den Rollback erneut."
+      exit 1
+    elif [[ "$DAEMON_MATCHES" == "0" && "$CLI_MATCHES" == "0" ]]; then
+      warn "Der Gateway-Status dieser Installation konnte nicht geprüft werden. Der Gateway dieser Installation muss gestoppt sein."
+    fi
+
+    # Prüfsummen, Tausch und das erneute Anwenden späterer Löschungen übernimmt
+    # snapshot-store.mjs. Es läuft dort, wo der Speicher liegt.
+    SNAPSHOT_TOOL=""
+    TOOL_ROOTS=("$TARGET_DIR/extensions/memory-lancedb-namespaced")
+    [[ "$IS_REMOTE" == "1" ]] || TOOL_ROOTS=("$PLUGIN_SRC" "$SOURCE_DIR" "${TOOL_ROOTS[@]}")
+    for tool_root in "${TOOL_ROOTS[@]}"; do
+      if run_target "test -f $(q "$tool_root/scripts/snapshot-store.mjs") && test -f $(q "$tool_root/lib/snapshot/reapply-tombstones.js")"; then
+        SNAPSHOT_TOOL="$tool_root/scripts/snapshot-store.mjs"
+        break
+      fi
+    done
+    if [[ -z "$SNAPSHOT_TOOL" ]]; then
+      error "scripts/snapshot-store.mjs fehlt auf dem Ziel. Aktualisiere zuerst das Plugin (--update-plugin-only). Es wurde nichts geändert."
+      exit 1
+    fi
+
+    CONFIG_BEFORE=""
+    STORE_EXISTED=0
+    if run_target "test -d $(q "$STORE_PATH")"; then STORE_EXISTED=1; fi
+    # Nicht unter memory: Das kann selbst der Speicher sein, der getauscht wird.
+    ROLLBACK_WORK=$(run_target "mktemp -d $(q "$TARGET_DIR/.plur1bus-rollback.XXXXXX")")
+    abort_rollback() {
+      error "$1"
+      if [[ -n "$CONFIG_BEFORE" ]]; then
+        run_target "cp -p $(q "$CONFIG_BEFORE") $(q "$TARGET_CONFIG")" || error "openclaw.json liegt unter $CONFIG_BEFORE"
+      fi
+      run_target "rm -rf -- $(q "$ROLLBACK_WORK")" || warn "Bitte löschen: $ROLLBACK_WORK"
+      # snapshot-store.mjs legt sie vor dem ersten Umbenennen an und löscht sie erst nach dem Tausch.
+      if run_target "test -f $(q "$SNAPSHOT_DIR/.restore-unfinished")"; then
+        error "Rollback abgebrochen. Der Tausch des Speichers ist nicht fertig geworden, der Speicher ist möglicherweise unvollständig."
+        error "Starte den Gateway nicht. Starte den Rollback erneut: Er stellt zuerst den vorherigen Stand wieder her."
+      elif [[ "$STORE_EXISTED" == "1" ]] && ! run_target "test -d $(q "$STORE_PATH")"; then
+        error "Rollback abgebrochen. Der Speicher fehlt unter $STORE_PATH, die Meldung oben nennt seinen Ort."
+      else
+        error "Rollback abgebrochen. Speicher und openclaw.json sind unverändert."
+      fi
+      exit 1
+    }
+    trap 'abort_rollback "Der Rollback wurde unterbrochen."' INT TERM HUP
+
+    if ! run_target "tar -xzf $(q "$LATEST_SNAP") -C $(q "$ROLLBACK_WORK") && test -d $(q "$ROLLBACK_WORK/$STORE_NAME")"; then
+      abort_rollback "Snapshot unvollständig oder nicht lesbar: $LATEST_SNAP"
+    fi
+    while IFS=$'\t' read -r key file; do
+      [[ -n "$key" ]] || continue
+      folder="$ROLLBACK_WORK/places/$key"
+      run_target "mkdir -p $(q "$folder") && tar -xzf $(q "$SNAPSHOT_DIR/$file") -C $(q "$folder")" </dev/null ||
+        abort_rollback "Snapshot unvollständig oder nicht lesbar: $SNAPSHOT_DIR/$file"
+    done < <(jq -r '.places[]? | "\(.key)\t\(.file)"' <<< "$SNAP_CONTENT")
+
+    # Die alte Config gehört zum alten Speicher und nennt den Speicherort, den
+    # das Anwenden der Löschungen braucht. Deshalb kommt sie zuerst.
+    if [[ -n "$MATCHING_BAK" ]]; then
+      saved_config="$TARGET_CONFIG.pre-rollback.$(date +%Y%m%d-%H%M%S)"
+      run_target "cp -p $(q "$TARGET_CONFIG") $(q "$saved_config")" || abort_rollback "openclaw.json konnte nicht gesichert werden."
+      CONFIG_BEFORE="$saved_config"
+      run_target "cp $(q "$MATCHING_BAK") $(q "$TARGET_CONFIG")" || abort_rollback "openclaw.json konnte nicht zurückgesetzt werden."
+    fi
+
+    # Der übernommene Snapshot nennt die Orte, von denen er stammt. Daran prüft
+    # snapshot-store.mjs, ob er zur Config gehört. Kann es die Config nicht lesen,
+    # geht er nur an diese Orte zurück.
+    IMPORT_SNAPSHOT=$(cat << 'NODEEOF'
+import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+const [tool, stateDir, work, copy, store, text] = process.argv.slice(2);
+const content = JSON.parse(text);
+const load = (path) => import(pathToFileURL(join(dirname(tool), "..", path)).href);
+try {
+  const { configuredStoreRoot, configuredWriterRoot, readPluginConfigFile } = await load("lib/store-location.js");
+  const { createSnapshot } = await load("lib/snapshot/store-snapshot.js");
+  const real = (path) => (existsSync(path) ? realpathSync(path) : resolve(path));
+  let config;
+  try { config = readPluginConfigFile(stateDir); } catch (error) { console.error(`snapshot-store: warning: ${error.message}`); }
+  if (config?.baseDbPath && ![configuredStoreRoot(config, stateDir), configuredWriterRoot(config, stateDir)].some((path) => real(path) === real(store))) {
+    throw new Error(`The snapshot holds ${store}, openclaw.json names ${configuredStoreRoot(config, stateDir)}`);
+  }
+  const places = content.places ?? [];
+  const { id, dir } = await createSnapshot({ stateDir, baseDbPath: join(work, copy), label: "installer-rollback", configured: false,
+    excludeStoreNames: content.excluded ?? [], live: { places: places.map(({ key }) => ({ key, path: join(work, "places", key) })), registryDir: join(work, "registry") } });
+  const file = join(dir, "snapshot.json");
+  const manifest = JSON.parse(readFileSync(file, "utf8"));
+  if (places.length > 0 && manifest.places?.length !== places.length) throw new Error("The plugin on the target is too old for this snapshot. Update it first (--update-plugin-only)");
+  delete manifest.activeGeneration;
+  Object.assign(manifest, { baseDbPath: store, configured: true, places: places.map(({ key, path }) => ({ key, path })) },
+    "activeGeneration" in content ? { activeGeneration: content.activeGeneration } : {});
+  writeFileSync(file, `${JSON.stringify(manifest, null, 2)}\n`);
+  // The deletions lie next to the path as configured. Only the config names it for sure.
+  console.log(JSON.stringify({ id, target: config ? real(store) : store }));
+} catch (error) {
+  console.error(`snapshot-store: ${error.message}`);
+  process.exitCode = 1;
+}
+NODEEOF
+)
+    # Ohne baseDbPath liegt der Speicher im HOME des Gateways, auch bei einem anderen State-Verzeichnis.
+    TOOL_ENV=""
+    if [[ "$STORE_PATH" == "$TARGET_HOME/.openclaw/memory/lancedb-namespaced" ]]; then TOOL_ENV="OPENCLAW_STATE_DIR=$(q "$TARGET_DIR") "; fi
+    IMPORTED=$(run_target "${TOOL_ENV}node --input-type=module - $(q "$SNAPSHOT_TOOL") $(q "$TARGET_DIR") $(q "$ROLLBACK_WORK") $(q "$STORE_NAME") $(q "$STORE_PATH") $(q "$SNAP_CONTENT")" <<< "$IMPORT_SNAPSHOT") ||
+      abort_rollback "Der Snapshot konnte nicht übernommen werden."
+    RESTORE_STATUS=0
+    # Ab hier passen Speicher und Config erst nach dem Tausch wieder zusammen.
+    trap '' INT TERM HUP
+    RESTORED=$(run_target "${TOOL_ENV}node $(q "$SNAPSHOT_TOOL") restore --state-dir $(q "$TARGET_DIR") --base-db-path $(q "$(jq -r '.target' <<< "$IMPORTED")") --id $(q "$(jq -r '.id' <<< "$IMPORTED")") --json") || RESTORE_STATUS=$?
+    if [[ "$RESTORE_STATUS" != "0" ]] && ! jq -e '.error.reason == "carry-over-incomplete"' <<< "$RESTORED" >/dev/null 2>&1; then
+      if jq -e '.error.message | strings | contains("$include")' <<< "$RESTORED" >/dev/null 2>&1; then
+        error "Setze den Inhalt von \$include selbst in ${MATCHING_BAK:-$TARGET_CONFIG} ein und starte den Rollback erneut."
+      fi
+      abort_rollback "Der Speicher konnte nicht wiederhergestellt werden."
+    fi
+    exit_on_signals
+    run_target "rm -rf -- $(q "$ROLLBACK_WORK")" || warn "Bitte löschen: $ROLLBACK_WORK"
+    [[ -z "$CONFIG_BEFORE" ]] || ok "openclaw.json wiederhergestellt aus: $MATCHING_BAK (vorherige Fassung: $CONFIG_BEFORE)"
     ok "LanceDB wiederhergestellt aus: $LATEST_SNAP"
+    while IFS= read -r place; do
+      [[ -z "$place" ]] || ok "Ebenso zurückgespielt: $place"
+    done < <(jq -r '.result.places[]? | "\(.path) (vorher: \(.preRestorePath // "keiner"))"' <<< "$RESTORED")
+    info "Seitdem gelöschte Erinnerungen bleiben gelöscht. Vorheriger Speicher: $(jq -r '.result.preRestorePath // "keiner"' <<< "$RESTORED")"
+    if [[ "$RESTORE_STATUS" != "0" ]]; then
+      error "Ein Teil des Speichers liegt noch im vorherigen Ordner, siehe Meldung oben."
+      exit 1
+    fi
   fi
 
   echo
   echo -e "${BOLD}Rollback abgeschlossen.${RESET}"
-  echo "  Gateway neu starten:"
+  echo "  Gateway starten:"
   if [[ "$IS_REMOTE" == "1" ]]; then
-    echo "    ssh $SSH_HOST 'systemctl --user restart openclaw-gateway.service'"
+    echo "    ssh $SSH_HOST 'systemctl --user start openclaw-gateway.service'"
   else
-    echo "    systemctl --user restart openclaw-gateway.service"
+    echo "    systemctl --user start openclaw-gateway.service"
   fi
   echo
   exit 0
@@ -788,16 +1220,8 @@ if [[ "$UPDATE_ONLY" == "1" ]]; then
   fi
 
   info "Kopiere memory-lancedb-namespaced..."
-  if [[ "$DRY_RUN" == "1" ]]; then
-    dryrun "rsync -a --delete '$PLUGIN_SRC' '$EXTENSIONS_DIR/'"
-  else
-    if [[ "$IS_REMOTE" == "1" ]]; then
-      rsync -a --delete "$PLUGIN_SRC" "${SSH_HOST}:${EXTENSIONS_DIR}/"
-    else
-      rsync -a --delete "$PLUGIN_SRC" "$EXTENSIONS_DIR/"
-    fi
-    ok "Plugin aktualisiert: $EXTENSIONS_DIR/memory-lancedb-namespaced/"
-  fi
+  copy_to_target "$PLUGIN_SRC" "$EXTENSIONS_DIR/"
+  [[ "$DRY_RUN" == "1" ]] || ok "Plugin aktualisiert: $EXTENSIONS_DIR/memory-lancedb-namespaced/"
   refresh_plugin_registry
   if [[ -n "$REMINDER_MODEL" ]]; then
     select_reminder_model
@@ -816,6 +1240,9 @@ if [[ "$UPDATE_ONLY" == "1" ]]; then
 
   echo
   echo -e "${BOLD}Plugin-Update abgeschlossen.${RESET}"
+  PLUGIN_BLOCKER=$(plugin_blocker)
+  [[ -z "$PLUGIN_BLOCKER" ]] || warn "PLUR1BUS wird mit dieser Config nicht als aktiv bestätigt. $PLUGIN_BLOCKER"
+  warn_installer_allowlist
   echo
   if [[ "$REMINDER_GATEWAY_RESTARTED" == "0" ]]; then
     echo "  Gateway neu starten:"
@@ -857,6 +1284,20 @@ if [[ ! -f "$INSTALLER_CONFIG_HELPER" ]]; then
 fi
 ok "Plugin-Quellen vorhanden"
 
+# Führt einen Befehl des Helfers aus, die Eingabe kommt über stdin. Ein Ergebnis,
+# das nicht der Bedingung entspricht, ist ein Fehler, auch bei Exit-Code 0: Sonst
+# stünde es als leerer Eintrag in openclaw.json.
+installer_config() {
+  local command="$1" condition="${2:-type == \"object\"}" output
+  output=$(node "$INSTALLER_CONFIG_HELPER" "$command" --stdin) || return 1
+  if ! jq -e "$condition" <<< "$output" >/dev/null 2>&1; then
+    error "Der Installer-Helfer hat für $command kein brauchbares Ergebnis geliefert: $INSTALLER_CONFIG_HELPER"
+    return 1
+  fi
+  printf '%s\n' "$output"
+}
+PLUGIN_ENTRY_CONDITION='type == "object" and (.config | type == "object")'
+
 # Remote-Verbindung testen
 if [[ "$IS_REMOTE" == "1" ]]; then
   if ! ssh -o ConnectTimeout=5 -o BatchMode=yes "$SSH_HOST" "echo ok" &>/dev/null; then
@@ -867,11 +1308,12 @@ if [[ "$IS_REMOTE" == "1" ]]; then
 fi
 
 # Ziel-openclaw.json vorhanden?
-if ! run_target "test -f '$TARGET_CONFIG'" 2>/dev/null; then
+if ! run_target "test -f $(q "$TARGET_CONFIG")" 2>/dev/null; then
   error "Keine openclaw.json gefunden unter $TARGET_CONFIG"
   error "Ist das ein gültiges OpenClaw-Verzeichnis?"
   exit 1
 fi
+require_strict_target_config || exit 1
 ok "openclaw.json gefunden"
 
 # Mindestversion prüfen. CLI-Version ist maßgeblich; meta.lastTouchedVersion in
@@ -917,23 +1359,95 @@ INSTALL_LOG_CONTENT=""
 
 # Bestehende Config als Default verwenden. Full-Install darf bei Updates nicht
 # versehentlich Keys, Pfade oder moderne 4.x-Konfigurationen überschreiben.
-EXISTING_PLUGIN_ENTRY=$(run_target "jq -c '.plugins.entries[\"memory-lancedb-namespaced\"] // null' '$TARGET_CONFIG' 2>/dev/null" || echo "null")
-EXISTING_EMBEDDING_KEY=$(run_target "jq -r '.plugins.entries[\"memory-lancedb-namespaced\"].config.embedding.apiKey // empty' '$TARGET_CONFIG' 2>/dev/null" || true)
-EXISTING_EMBEDDING_PROVIDER=$(run_target "jq -r '.plugins.entries[\"memory-lancedb-namespaced\"].config.embedding.provider // empty' '$TARGET_CONFIG' 2>/dev/null" || true)
-EXISTING_EMBEDDING_MODEL=$(run_target "jq -r '.plugins.entries[\"memory-lancedb-namespaced\"].config.embedding.model // empty' '$TARGET_CONFIG' 2>/dev/null" || true)
-EXISTING_EMBEDDING_BASE_URL=$(run_target "jq -r '.plugins.entries[\"memory-lancedb-namespaced\"].config.embedding.baseUrl // empty' '$TARGET_CONFIG' 2>/dev/null" || true)
-EXISTING_EMBEDDING_DIMS=$(run_target "jq -r '.plugins.entries[\"memory-lancedb-namespaced\"].config.embedding.dimensions // empty' '$TARGET_CONFIG' 2>/dev/null" || true)
-EXISTING_BASE_DB_PATH=$(run_target "jq -r '.plugins.entries[\"memory-lancedb-namespaced\"].config.baseDbPath // empty' '$TARGET_CONFIG' 2>/dev/null" || true)
-EXISTING_COHERE_KEY=$(run_target "jq -r '.plugins.entries[\"memory-lancedb-namespaced\"].config.reranker.apiKey // empty' '$TARGET_CONFIG' 2>/dev/null" || true)
-EXISTING_RERANKER_PROVIDER=$(run_target "jq -r '.plugins.entries[\"memory-lancedb-namespaced\"].config.reranker.provider // empty' '$TARGET_CONFIG' 2>/dev/null" || true)
-EXISTING_RERANKER_MODEL=$(run_target "jq -r '.plugins.entries[\"memory-lancedb-namespaced\"].config.reranker.model // empty' '$TARGET_CONFIG' 2>/dev/null" || true)
-EXISTING_MEMORY_SLOT=$(run_target "jq -r '.plugins.slots.memory // empty' '$TARGET_CONFIG' 2>/dev/null" || true)
-MEMORY_SEARCH_EMBEDDING_KEY=$(run_target "jq -r '.agents.defaults.memorySearch.remote.apiKey // empty' '$TARGET_CONFIG' 2>/dev/null" || true)
-MEMORY_SEARCH_EMBEDDING_MODEL=$(run_target "jq -r '.agents.defaults.memorySearch.model // empty' '$TARGET_CONFIG' 2>/dev/null" || true)
-EXISTING_ACTIVE_MEMORY_ENTRY=$(run_target "jq -c '.plugins.entries[\"active-memory\"] // null' '$TARGET_CONFIG' 2>/dev/null" || echo "null")
-DEFAULT_CHAT_MODEL=$(run_target "jq -r '.agents.defaults.model.primary // empty' '$TARGET_CONFIG' 2>/dev/null" || true)
-DEFAULT_CHAT_FALLBACK=$(run_target "jq -r '.agents.defaults.model.fallbacks[0] // empty' '$TARGET_CONFIG' 2>/dev/null" || true)
+EXISTING_PLUGIN_ENTRY=$(run_target "jq -c '.plugins.entries[\"memory-lancedb-namespaced\"] // null' $(q "$TARGET_CONFIG") 2>/dev/null" || echo "null")
+EXISTING_EMBEDDING_PROVIDER=$(run_target "jq -r '.plugins.entries[\"memory-lancedb-namespaced\"].config.embedding.provider // empty' $(q "$TARGET_CONFIG") 2>/dev/null" || true)
+EXISTING_EMBEDDING_MODEL=$(run_target "jq -r '.plugins.entries[\"memory-lancedb-namespaced\"].config.embedding.model // empty' $(q "$TARGET_CONFIG") 2>/dev/null" || true)
+EXISTING_EMBEDDING_BASE_URL=$(run_target "jq -r '.plugins.entries[\"memory-lancedb-namespaced\"].config.embedding.baseUrl // empty' $(q "$TARGET_CONFIG") 2>/dev/null" || true)
+EXISTING_EMBEDDING_DIMS=$(run_target "jq -r '.plugins.entries[\"memory-lancedb-namespaced\"].config.embedding.dimensions // empty' $(q "$TARGET_CONFIG") 2>/dev/null" || true)
+EXISTING_RERANKER_PROVIDER=$(run_target "jq -r '.plugins.entries[\"memory-lancedb-namespaced\"].config.reranker.provider // empty' $(q "$TARGET_CONFIG") 2>/dev/null" || true)
+EXISTING_RERANKER_MODEL=$(run_target "jq -r '.plugins.entries[\"memory-lancedb-namespaced\"].config.reranker.model // empty' $(q "$TARGET_CONFIG") 2>/dev/null" || true)
+# Ein Schlüssel kann auch als Verweis eingetragen sein. Der Installer liest ihn
+# nicht, er lässt den Eintrag mit KEEP_CREDENTIAL stehen.
+KEEP_CREDENTIAL="__plur1bus_keep_credential__"
+has_existing_credential() {
+  jq -e --arg block "$1" '.config?[$block]? | objects | [.apiKey, .apiKeyRef, .apiKeyEnv] | any(. != null and . != "")' <<< "$EXISTING_PLUGIN_ENTRY" >/dev/null 2>&1
+}
+if [[ -z "$EXISTING_RERANKER_PROVIDER" ]] && has_existing_credential reranker; then EXISTING_RERANKER_PROVIDER="cohere"; fi
+EXISTING_MEMORY_SLOT=$(run_target "jq -r '.plugins.slots.memory // empty' $(q "$TARGET_CONFIG") 2>/dev/null" || true)
+MEMORY_SEARCH_EMBEDDING_KEY=$(run_target "jq -r '.agents.defaults.memorySearch.remote.apiKey | strings' $(q "$TARGET_CONFIG") 2>/dev/null" || true)
+MEMORY_SEARCH_EMBEDDING_MODEL=$(run_target "jq -r '.agents.defaults.memorySearch.model // empty' $(q "$TARGET_CONFIG") 2>/dev/null" || true)
+EXISTING_ACTIVE_MEMORY_ENTRY=$(run_target "jq -c '.plugins.entries[\"active-memory\"] // null' $(q "$TARGET_CONFIG") 2>/dev/null" || echo "null")
+DEFAULT_CHAT_MODEL=$(run_target "jq -r '.agents.defaults.model.primary // empty' $(q "$TARGET_CONFIG") 2>/dev/null" || true)
+DEFAULT_CHAT_FALLBACK=$(run_target "jq -r '.agents.defaults.model.fallbacks[0] // empty' $(q "$TARGET_CONFIG") 2>/dev/null" || true)
 INSTALL_LOG_CONTENT=$(read_target_file "$INSTALL_LOG_PATH" || true)
+
+# Speicherort nach der bestehenden Config. Eine Neukonfiguration behält ihn.
+# Auf einem entfernten Ziel zählt dessen HOME; seine Umgebung ist hier unbekannt.
+STORE_ROOT=""
+WRITER_ROOT=""
+SNAPSHOT_ROOT=""
+CONFIGURED_DIMENSIONS=""
+DIMENSIONS_PROBLEM=""
+STORE_CONTENT='{}'
+# Mit einem Argument gilt dieser Speicherort statt des eingetragenen.
+describe_store() {
+  local input location
+  if (($#)); then
+    input=$(jq --arg stateDir "$TARGET_DIR" --arg path "$1" '{stateDir: $stateDir, pluginConfig: ((.config? // {}) + {baseDbPath: $path})}' <<< "$EXISTING_PLUGIN_ENTRY")
+  elif [[ "$IS_REMOTE" == "1" ]]; then
+    input=$(jq --arg stateDir "$TARGET_DIR" '{stateDir: $stateDir, pluginConfig: (.config? // null)}' <<< "$EXISTING_PLUGIN_ENTRY")
+  else
+    input=$(jq -n --arg stateDir "$TARGET_DIR" '{stateDir: $stateDir}')
+  fi
+  location=$(HOME="$TARGET_HOME" installer_config describe-store <<< "$input") || return 1
+  STORE_ROOT=$(jq -r '.storeRoot' <<< "$location")
+  WRITER_ROOT=$(jq -r '.writerRoot' <<< "$location")
+  SNAPSHOT_ROOT=$(jq -r '.snapshotRoot // empty' <<< "$location")
+  CONFIGURED_DIMENSIONS=$(jq -r '.dimensions // empty' <<< "$location")
+  DIMENSIONS_PROBLEM=$(jq -r '.dimensionsProblem // empty' <<< "$location")
+  STORE_CONTENT=$(jq -c '{activeGeneration, places, excluded, problem}' <<< "$location")
+}
+# Die Ordner mit einer Tabelle in diesem Speicherordner: `agents` und, in
+# `skipped`, Kopien wie main.bak-20260804, die das Plugin nicht liest.
+store_folders() {
+  run_target "for table in $(q "$1")/*/memories.lance; do if [ -e \"\$table\" ]; then basename \"\$(dirname \"\$table\")\"; fi; done" </dev/null |
+    jq -Rn '{names: [inputs]}' | installer_config agent-folders
+}
+store_agents() {
+  store_folders "$1" | jq -r '.agents[]'
+}
+
+TARGET_STORE="$TARGET_DIR/memory/lancedb-namespaced"
+PLUGIN_DEFAULT_STORE="$TARGET_HOME/.openclaw/memory/lancedb-namespaced"
+# Ohne Eintrag, aber im Speicherplatz läuft das Plugin mit seinen Vorgaben.
+PLUGIN_IN_USE=0
+if [[ ( "$EXISTING_PLUGIN_ENTRY" != "null" && -n "$EXISTING_PLUGIN_ENTRY" ) || "$EXISTING_MEMORY_SLOT" == "$PLUGIN_ID" ]]; then PLUGIN_IN_USE=1; fi
+if [[ "$PLUGIN_IN_USE" == "0" ]]; then
+  describe_store "$TARGET_STORE"
+  if ! same_target_path "$TARGET_STORE" "$PLUGIN_DEFAULT_STORE" && [[ -n "$(store_agents "$PLUGIN_DEFAULT_STORE")" ]]; then
+    info "Unter $PLUGIN_DEFAULT_STORE liegt ein weiterer PLUR1BUS-Speicher. Diese Installation nutzt ihn nicht, sie bekommt einen eigenen unter $TARGET_STORE."
+  fi
+elif ! describe_store; then
+  warn "Der Speicherort aus openclaw.json ist nicht auflösbar. Snapshot, Dimensionsprüfung, Speicherordner und GC-Script werden ausgelassen."
+elif ! jq -e '.config?.baseDbPath? | strings | test("\\S")' <<< "$EXISTING_PLUGIN_ENTRY" >/dev/null 2>&1 &&
+  ! same_target_path "$STORE_ROOT" "$PLUGIN_DEFAULT_STORE"; then
+  # Ohne baseDbPath schreibt das Plugin in das HOME des Gateways. Ob es dort den
+  # Speicher dieser Installation hat, weiß nur der Nutzer.
+  CONFIGURED_STORE="$STORE_ROOT"
+  describe_store "$PLUGIN_DEFAULT_STORE"
+  if [[ -z "$(store_agents "$WRITER_ROOT")" ]]; then
+    describe_store "$CONFIGURED_STORE"
+  else
+    warn "openclaw.json nennt keinen baseDbPath. Das Plugin nutzt dann $PLUGIN_DEFAULT_STORE, und dort liegt ein Speicher."
+    [[ -n "$(store_agents "$CONFIGURED_STORE")" ]] || warn "Unter $CONFIGURED_STORE liegt keiner."
+    if [[ "$NON_INTERACTIVE" == "1" ]] || ! confirm "Gehört der Speicher unter $PLUGIN_DEFAULT_STORE zu dieser Installation?" "y"; then
+      error "Der Speicher dieser Installation ist nicht eindeutig. Trage seinen Ort in $TARGET_CONFIG ein und starte den Installer erneut:"
+      error "  plugins.entries.$PLUGIN_ID.config.baseDbPath"
+      error "Es wurde nichts geändert."
+      exit 1
+    fi
+  fi
+fi
 
 FEATURE_PLAN_INPUT=$(jq -n \
   --slurpfile existing <(printf '%s' "$EXISTING_PLUGIN_ENTRY") \
@@ -945,7 +1459,11 @@ FEATURE_PLAN_INPUT=$(jq -n \
     installLogContent: $log,
     mode: "preserve"
   }')
-FEATURE_UPDATE_PLAN=$(node "$INSTALLER_CONFIG_HELPER" feature-plan --stdin <<< "$FEATURE_PLAN_INPUT")
+if ! FEATURE_UPDATE_PLAN=$(installer_config feature-plan <<< "$FEATURE_PLAN_INPUT"); then
+  error "Mit der bestehenden PLUR1BUS-Config startet das Plugin nicht, der Grund steht darüber."
+  error "Korrigiere die Einstellung in $TARGET_CONFIG und starte den Installer erneut. Es wurde nichts geändert."
+  exit 1
+fi
 eval "$(printf '%s' "$FEATURE_UPDATE_PLAN" | jq -r '@sh "FEATURE_UPDATE_IS_UPDATE=\(.isUpdate) DETECTED_BY_CONFIG=\(.detectedBy.config) DETECTED_BY_LOG=\(.detectedBy.log) NEW_FEATURE_COUNT=\(.newlyActivated | length) PRESERVED_DISABLED_COUNT=\(.preservedDisabled | length)"')"
 
 if [[ "$FEATURE_UPDATE_IS_UPDATE" == "true" ]]; then
@@ -978,9 +1496,17 @@ case "$FEATURE_UPDATE_MODE" in
   preserve|safe|recommended) FEATURE_POLICY_MODE="$FEATURE_UPDATE_MODE" ;;
   *) error "Ungültiger Feature-Modus: $FEATURE_UPDATE_MODE"; exit 2 ;;
 esac
-EMBEDDING_KEY_DEFAULT="$EXISTING_EMBEDDING_KEY"
-[[ -z "$EMBEDDING_KEY_DEFAULT" ]] && EMBEDDING_KEY_DEFAULT="$MEMORY_SEARCH_EMBEDDING_KEY"
+EMBEDDING_KEY_DEFAULT="$MEMORY_SEARCH_EMBEDDING_KEY"
 [[ -z "$EMBEDDING_KEY_DEFAULT" ]] && EMBEDDING_KEY_DEFAULT='${OPENAI_API_KEY}'
+OPENAI_KEY_DEFAULT="$EMBEDDING_KEY_DEFAULT"
+if has_existing_credential embedding; then
+  EMBEDDING_KEY_DEFAULT="$KEEP_CREDENTIAL"
+  # Der Schlüssel eines anderen Anbieters gehört nicht zu OpenAI.
+  case "${EXISTING_EMBEDDING_BASE_URL%/}" in
+    ""|https://api.openai.com/v1) OPENAI_KEY_DEFAULT="$KEEP_CREDENTIAL" ;;
+    *) OPENAI_KEY_DEFAULT='${OPENAI_API_KEY}' ;;
+  esac
+fi
 EMBEDDING_MODEL_DEFAULT="$EXISTING_EMBEDDING_MODEL"
 [[ -z "$EMBEDDING_MODEL_DEFAULT" ]] && EMBEDDING_MODEL_DEFAULT="$MEMORY_SEARCH_EMBEDDING_MODEL"
 [[ -z "$EMBEDDING_MODEL_DEFAULT" ]] && EMBEDDING_MODEL_DEFAULT="text-embedding-3-large"
@@ -1000,7 +1526,7 @@ case "$MEMORY_CONFIG_MODE" in
     info "Memory-Config wird übernommen; keine provider-spezifischen Defaults werden gesetzt."
     ;;
   reconfigure)
-    info "Memory-Config wird bewusst neu konfiguriert."
+    info "Der Installer fragt nur die wichtigsten Einstellungen ab. Alle anderen bleiben, wie sie sind."
     ;;
   fresh)
     info "Memory-Config wird neu angelegt."
@@ -1040,7 +1566,27 @@ RERANKER_LOCAL_CACHE_DIR="\${OPENCLAW_HOME}/models/plur1bus"
 # Das interaktive Bash-Fallback unten bleibt für Kompatibilität aktiv.
 # Aufruf via Node: node "$(dirname "$0")/provider-wizard.mjs" > /tmp/wizard-out.json
 
-if [[ "$KEEP_EXISTING_MEMORY_CONFIG" != "1" ]]; then
+# Nach einem Re-Embedding gehört der Embedding-Block zur aktiven Generation. Ein
+# anderer Block schaltet auf den alten Speicher zurück oder verhindert den Start.
+KEEP_EMBEDDING=0
+EXISTING_VECTOR_MODEL=$(jq -r '.config?.embedding? | objects
+  | if .provider == "local-transformers" then .local.model? elif .provider == "local-inference" then .instance.profile? else .model end
+  | strings' <<< "$EXISTING_PLUGIN_ENTRY")
+KEEP_RERANKER=0
+KEEP_OBSIDIAN=0
+use_existing_embedding() {
+  KEEP_EMBEDDING=1
+  EMBEDDING_PROVIDER="${EXISTING_EMBEDDING_PROVIDER:-openai-compatible}"
+  EMBEDDING_MODEL="$EXISTING_EMBEDDING_MODEL"
+  EMBEDDING_DIMENSIONS="$CONFIGURED_DIMENSIONS"
+  EMBEDDING_BASE_URL="$EXISTING_EMBEDDING_BASE_URL"
+}
+if [[ "$MEMORY_CONFIG_MODE" == "reconfigure" ]] && jq -e '.config.reembedding.activeGeneration // empty' <<< "$EXISTING_PLUGIN_ENTRY" >/dev/null; then
+  use_existing_embedding
+  info "Das Embedding bleibt unverändert: Der Speicher wurde bereits auf ein anderes Modell umgestellt. Wechsle es im Dashboard."
+fi
+
+if [[ "$KEEP_EXISTING_MEMORY_CONFIG" != "1" && "$KEEP_EMBEDDING" == "0" ]]; then
 echo ""
 info "Embedding-Provider-Auswahl:"
 info "  1) Local google/embeddinggemma-2 — empfohlen: einheitlicher lokaler Standard, Apache 2.0 (auch kommerziell nutzbar), 768d/Matryoshka, 8K Kontext, verifizierter ~0,35-GB-Q8-Download."
@@ -1051,7 +1597,12 @@ info "  4) Local multilingual-e5-small — lokal/privat, kein API-Key, CPU/Downl
 info "  5) Local JinaAI jina-embeddings-v3 — Bestandsoption; mehrsprachig, Matryoshka, optionaler verifizierter ~0,58-GB-Q8-Download."
 warn "     Lizenz: CC BY-NC 4.0 — nicht für kommerzielle Nutzung."
 info "  6) Custom OpenAI-compatible — OpenRouter, lokales Gateway oder kompatible Provider."
-prompt_choice EMBEDDING_PROVIDER_MODE "Embedding provider: gemma2=EmbeddingGemma 2 empfohlen, jina5=JinaAI v5 Nano, openai=remote, local=E5, jina=JinaAI v3, custom=OpenAI-kompatibel" "gemma2" "gemma2" "jina5" "openai" "local" "jina" "custom"
+if [[ "$MEMORY_CONFIG_MODE" == "reconfigure" ]]; then
+  info "Bisher: ${EXISTING_EMBEDDING_PROVIDER:-Vorgabe des Plugins} ${EXISTING_VECTOR_MODEL}"
+  prompt_choice EMBEDDING_PROVIDER_MODE "Embedding provider: keep=unverändert lassen, gemma2=EmbeddingGemma 2 empfohlen, jina5=JinaAI v5 Nano, openai=remote, local=E5, jina=JinaAI v3, custom=OpenAI-kompatibel" "keep" "keep" "gemma2" "jina5" "openai" "local" "jina" "custom"
+else
+  prompt_choice EMBEDDING_PROVIDER_MODE "Embedding provider: gemma2=EmbeddingGemma 2 empfohlen, jina5=JinaAI v5 Nano, openai=remote, local=E5, jina=JinaAI v3, custom=OpenAI-kompatibel" "gemma2" "gemma2" "jina5" "openai" "local" "jina" "custom"
+fi
 
 # Nicht-interaktiv oder Probelauf: Die (nicht mehr voreingestellte) Nano-Wahl braucht die ausdrückliche
 # Lizenzzustimmung. Ohne PLUR1BUS_ACCEPT_NONCOMMERCIAL_LICENSE=1 fällt der
@@ -1063,9 +1614,12 @@ if [[ "$EMBEDDING_PROVIDER_MODE" == "jina5" && ( "$NON_INTERACTIVE" == "1" || "$
 fi
 
 case "$EMBEDDING_PROVIDER_MODE" in
+  keep)
+    use_existing_embedding
+    ;;
   openai)
     EMBEDDING_PROVIDER="openai"
-    OPENAI_KEY="${EMBEDDING_KEY_DEFAULT}"
+    OPENAI_KEY="$OPENAI_KEY_DEFAULT"
     prompt_secret OPENAI_KEY "OpenAI API Key" "$OPENAI_KEY"
     EMBEDDING_MODEL="text-embedding-3-large"
     EMBEDDING_DIMENSIONS=3072
@@ -1144,7 +1698,12 @@ case "$EMBEDDING_PROVIDER_MODE" in
     elif [[ -z "$EMBEDDING_DIMENSIONS" ]]; then
       EMBEDDING_DIMENSIONS=1024
     fi
-    prompt_input EMBEDDING_DIMENSIONS "Embedding-Dimension (muss zur DB passen)" "$EMBEDDING_DIMENSIONS"
+    while true; do
+      prompt_input EMBEDDING_DIMENSIONS "Embedding-Dimension (muss zur DB passen)" "$EMBEDDING_DIMENSIONS"
+      [[ ! "$EMBEDDING_DIMENSIONS" =~ ^[1-9][0-9]{0,5}$ ]] || break
+      warn "Die Dimension muss eine positive ganze Zahl sein."
+      EMBEDDING_DIMENSIONS=1024
+    done
     ;;
 esac
 fi
@@ -1157,12 +1716,26 @@ info "Reranker-Auswahl:"
 info "  1) Local BGE reranker-v2-m3 — empfohlen: frei, mehrsprachig, Apache 2.0, verifizierter ~570-MB-ONNX-Download."
 info "  2) Cohere rerank — remote, API-Key erforderlich."
 info "  3) Disabled — Vector-only Recall."
-prompt_choice RERANKER_PROVIDER_MODE "Reranker provider: local=BGE empfohlen, cohere=remote, disabled=aus" "local" "local" "cohere" "disabled"
+if [[ "$MEMORY_CONFIG_MODE" == "reconfigure" ]]; then
+  info "Bisher: ${EXISTING_RERANKER_PROVIDER:-keiner}"
+  prompt_choice RERANKER_PROVIDER_MODE "Reranker provider: keep=unverändert lassen, local=BGE empfohlen, cohere=remote, disabled=aus" "keep" "keep" "local" "cohere" "disabled"
+else
+  prompt_choice RERANKER_PROVIDER_MODE "Reranker provider: local=BGE empfohlen, cohere=remote, disabled=aus" "local" "local" "cohere" "disabled"
+fi
 case "$RERANKER_PROVIDER_MODE" in
+  keep)
+    KEEP_RERANKER=1
+    RERANKER_PROVIDER="${EXISTING_RERANKER_PROVIDER:-disabled}"
+    ;;
   cohere)
     RERANKER_PROVIDER="cohere"
-    prompt_secret COHERE_KEY "Cohere API Key" "${EXISTING_COHERE_KEY:-\${COHERE_API_KEY}}"
-    RERANKER_MODEL="${EXISTING_RERANKER_MODEL:-rerank-v3.5}"
+    COHERE_KEY='${COHERE_API_KEY}'
+    # Schlüssel und Modell eines anderen Anbieters passen nicht zu Cohere.
+    if [[ "$EXISTING_RERANKER_PROVIDER" == "cohere" ]]; then
+      RERANKER_MODEL="${EXISTING_RERANKER_MODEL:-rerank-v3.5}"
+      ! has_existing_credential reranker || COHERE_KEY="$KEEP_CREDENTIAL"
+    fi
+    prompt_secret COHERE_KEY "Cohere API Key" "$COHERE_KEY"
     prompt_input RERANKER_MODEL "Cohere Rerank-Modell" "$RERANKER_MODEL"
     ;;
   local)
@@ -1176,17 +1749,24 @@ case "$RERANKER_PROVIDER_MODE" in
 esac
 
 # Embedding-Fallback
+if [[ "$KEEP_EMBEDDING" == "0" ]]; then
 echo ""
 info "Embedding-Fallback: zweiter OpenAI/OpenAI-kompatibler Endpunkt falls Primary nicht erreichbar."
 warn "  ⚠️  Fallback MUSS dasselbe Modell / dieselbe Dimension verwenden — LanceDB hat fixes Schema."
-if [[ "$EMBEDDING_PROVIDER" != "local-transformers" ]] && confirm "Embedding-Fallback konfigurieren?" "n"; then
+fi
+if [[ "$KEEP_EMBEDDING" == "0" && "$EMBEDDING_PROVIDER" != "local-transformers" ]] && confirm "Embedding-Fallback konfigurieren?" "n"; then
   USE_EMBEDDING_FALLBACK="y"
   prompt_secret EMBEDDING_FALLBACK_KEY     "Fallback API Key" "\${OPENAI_API_KEY_FALLBACK}"
   prompt_input EMBEDDING_FALLBACK_BASEURL "Fallback Base-URL (leer = Provider-Default)" ""
   prompt_input EMBEDDING_FALLBACK_MODEL   "Fallback Modell (leer = wie Primary)" ""
 fi
 
-if confirm "LLM-Merging aktivieren? (dedupliziert ähnliche Memories über das effektive OpenClaw-Agentenmodell)" "n"; then
+# Ohne Angabe ist das Merging an. Nur eine neue Installation schlägt „nein“ vor.
+MERGING_DEFAULT="n"
+if [[ "$MEMORY_CONFIG_MODE" == "reconfigure" ]] && ! jq -e '.config?.merging?.enabled? == false' <<< "$EXISTING_PLUGIN_ENTRY" >/dev/null; then
+  MERGING_DEFAULT="y"
+fi
+if confirm "LLM-Merging aktivieren? (dedupliziert ähnliche Memories über das effektive OpenClaw-Agentenmodell)" "$MERGING_DEFAULT"; then
   USE_MERGING="y"
   info "Merging übernimmt die live OpenClaw-Modellauswahl; der Installer persistiert kein Chat-Modell und keine direkte Route."
 fi
@@ -1194,53 +1774,43 @@ fi
 else
   EMBEDDING_PROVIDER="${EXISTING_EMBEDDING_PROVIDER:-openai-compatible}"
   EMBEDDING_MODEL="${EXISTING_EMBEDDING_MODEL:-}"
-  EMBEDDING_DIMENSIONS="${EXISTING_EMBEDDING_DIMS:-3072}"
+  EMBEDDING_DIMENSIONS="$CONFIGURED_DIMENSIONS"
   EMBEDDING_BASE_URL="${EXISTING_EMBEDDING_BASE_URL:-}"
-  RERANKER_PROVIDER="${EXISTING_RERANKER_PROVIDER:-}"
-  [[ -z "$RERANKER_PROVIDER" && -n "$EXISTING_COHERE_KEY" ]] && RERANKER_PROVIDER="cohere"
-  [[ -z "$RERANKER_PROVIDER" ]] && RERANKER_PROVIDER="disabled"
+  RERANKER_PROVIDER="${EXISTING_RERANKER_PROVIDER:-disabled}"
 fi
 
 # v2.1.1: Pre-Flight-Check — vergleiche neue Dim mit bestehenden LanceDBs.
 # Verhindert silent Datenkorruption bei Provider-Wechsel.
 echo ""
-info "Pre-Flight: prüfe bestehende LanceDB-Dimensionen vs. neue Config ($EMBEDDING_DIMENSIONS)…"
-TARGET_DB_PATH="$TARGET_DIR/memory/lancedb-namespaced"
-EXISTING_DBS=$(run_target "ls -d '$TARGET_DB_PATH'/*/ 2>/dev/null | xargs -n1 basename 2>/dev/null || true" || echo "")
+info "Pre-Flight: prüfe bestehende LanceDB-Dimensionen vs. neue Config (${EMBEDDING_DIMENSIONS:-unbekannt})…"
+EXISTING_DBS=""
+if [[ -n "$WRITER_ROOT" ]]; then
+  STORE_FOLDERS=$(store_folders "$WRITER_ROOT")
+  EXISTING_DBS=$(jq -r '.agents[]' <<< "$STORE_FOLDERS")
+  STORE_COPIES=$(jq -r '.skipped | join(", ")' <<< "$STORE_FOLDERS")
+  [[ -z "$STORE_COPIES" ]] || info "Übersprungen, kein Agentenname: $STORE_COPIES"
+fi
 if [[ -n "$EXISTING_DBS" ]]; then
   MISMATCH_COUNT=0
-  DIM_CHECK_SKIPPED=0
+  UNCHECKED_COUNT=0
+  STORE_TABLES="[]"
+  if [[ "$DRY_RUN" == "1" ]]; then
+    dryrun "Dry-run: LanceDB-Dimensionen wurden nicht live geprüft für: ${EXISTING_DBS//$'\n'/ }"
+  elif [[ "$IS_REMOTE" == "1" ]]; then
+    warn "Remote-Ziel: LanceDB-Dimensionen wurden nicht live geprüft für: ${EXISTING_DBS//$'\n'/ }"
+  else
+    DIMENSION_INPUT=$(jq -n --arg writerRoot "$WRITER_ROOT" --arg plugin "$PLUGIN_SRC" --arg stock "$STOCK_SRC" --arg source "$SOURCE_DIR" \
+      '{writerRoot: $writerRoot, packageRoots: [$plugin, $stock, $source]}')
+    STORE_TABLES=$(installer_config store-dimensions 'type == "array"' <<< "$DIMENSION_INPUT") || STORE_TABLES="[]"
+  fi
   while IFS= read -r ag; do
     [[ -z "$ag" ]] && continue
-    [[ "$ag" == "defaults" || "$ag" == "list" ]] && continue
-    # Schema-Dim per Python aus LanceDB lesen — funktioniert remote nicht direkt, nur lokal
-    if [[ "$DRY_RUN" == "1" ]]; then
-      DIM_CHECK_SKIPPED=1
-      dryrun "Dry-run: LanceDB-Dimensionen wurden nicht live geprüft für Agent '$ag'"
-      continue
-    fi
-    if [[ "$IS_REMOTE" == "1" ]]; then
-      DIM_CHECK_SKIPPED=1
-      warn "Remote-Ziel: LanceDB-Dimension für Agent '$ag' wurde nicht live geprüft."
-      continue
-    fi
-    DB_DIM=$(timeout 10s python3 -c "
-import sys
-try:
-  sys.path.insert(0, '$SOURCE_DIR/extensions/memory-lancedb-stock/node_modules/@lancedb/lancedb/dist/python')
-except: pass
-try:
-  import lancedb
-  db = lancedb.connect('$TARGET_DB_PATH/$ag')
-  if 'memories' in db.table_names():
-    tbl = db.open_table('memories')
-    for f in tbl.schema:
-      if f.name == 'vector':
-        print(str(f.type).split('<')[1].split('>')[0].split(',')[0].strip())
-        break
-except: pass
-" 2>/dev/null || echo "")
-    if [[ -n "$DB_DIM" && "$DB_DIM" != "$EMBEDDING_DIMENSIONS" ]]; then
+    DB_DIM=$(jq -r --arg agent "$ag" '.[] | select(.agent == $agent) | .dimension // empty' <<< "$STORE_TABLES")
+    if [[ -z "$DB_DIM" || -z "$EMBEDDING_DIMENSIONS" ]]; then
+      UNCHECKED_COUNT=$((UNCHECKED_COUNT + 1))
+      [[ "$DRY_RUN" == "1" || "$IS_REMOTE" == "1" ]] ||
+        warn "  Agent '$ag': Dimension nicht geprüft ($(jq -r --arg agent "$ag" --arg none "${DIMENSIONS_PROBLEM:-kein Vergleichswert}" '[.[] | select(.agent == $agent) | .error // empty][0] // $none' <<< "$STORE_TABLES"))"
+    elif [[ "$DB_DIM" != "$EMBEDDING_DIMENSIONS" ]]; then
       warn "  Agent '$ag': bestehende DB hat ${DB_DIM} dims, neue Config will $EMBEDDING_DIMENSIONS"
       MISMATCH_COUNT=$((MISMATCH_COUNT + 1))
     fi
@@ -1253,21 +1823,30 @@ except: pass
     warn ""
     warn "   Optionen:"
     warn "   1. Wechsel rückgängig (auf altes Modell zurück)"
-    warn "   2. Fresh DBs: rm -r $TARGET_DB_PATH/<agent>/  → Dreaming/Migrate füllen sie wieder"
+    warn "   2. Fresh DBs: rm -r $WRITER_ROOT/<agent>/  → Dreaming/Migrate füllen sie wieder"
     warn ""
-    if ! confirm "Trotzdem fortfahren?" "n"; then
+    # Bleibt das Embedding unverändert, macht ein Abbruch nichts besser.
+    if [[ "$KEEP_EXISTING_MEMORY_CONFIG" != "1" && "$KEEP_EMBEDDING" == "0" ]] && ! confirm "Trotzdem fortfahren?" "n"; then
       error "Abgebrochen wegen Dim-Mismatch."
       exit 1
     fi
-  elif [[ "$DIM_CHECK_SKIPPED" -gt 0 ]]; then
+  elif [[ "$UNCHECKED_COUNT" -gt 0 ]]; then
     if [[ "$DRY_RUN" == "1" ]]; then
       warn "Dry-run: LanceDB-Dimensionen wurden nicht live geprüft; keine Kompatibilitätszusage."
-    else
+    elif [[ "$IS_REMOTE" == "1" ]]; then
       warn "Remote-Ziel: LanceDB-Dimensionen wurden nicht live geprüft; keine Kompatibilitätszusage."
+    else
+      warn "$UNCHECKED_COUNT Agent-DB(s) wurden nicht geprüft; keine Kompatibilitätszusage."
     fi
+  elif [[ "$MEMORY_CONFIG_MODE" == "reconfigure" && "$KEEP_EMBEDDING" == "0" && "$EMBEDDING_MODEL" != "$EXISTING_VECTOR_MODEL" ]]; then
+    ok "Alle bestehenden DBs haben die passende Dimension."
+    warn "Ihre Vektoren stammen aber von ${EXISTING_VECTOR_MODEL:-einem anderen Modell}. Der Recall findet alte Erinnerungen damit kaum noch."
+    warn "Ohne Verlust wechselst du das Modell im Dashboard. Es berechnet die Vektoren neu."
   else
     ok "Alle bestehenden DBs sind kompatibel."
   fi
+elif [[ -z "$WRITER_ROOT" ]]; then
+  warn "LanceDB-Dimensionen wurden nicht geprüft; keine Kompatibilitätszusage."
 else
   info "Keine bestehenden DBs gefunden — Fresh-Install."
 fi
@@ -1276,29 +1855,43 @@ fi
 
 step "Schritt 2: Agenten ermitteln"
 
-AGENTS_JSON=$(run_target "jq -r 'if (.agents.list? | type) == \"array\" then .agents.list[]?.id else (.agents | keys[] | select(. != \"defaults\" and . != \"list\")) end' '$TARGET_CONFIG' 2>/dev/null || echo ''")
+# Agenten und ihre Workspaces nach der Regel von OpenClaw, siehe describeAgents
+# in installer-config.mjs. Von der Umgebung eines entfernten Ziels sind nur diese
+# drei Variablen bekannt.
+AGENT_ENV=null
+if [[ "$IS_REMOTE" == "1" ]]; then
+  AGENT_ENV=$(run_target "jq -nc '{HOME: env.HOME, OPENCLAW_HOME: env.OPENCLAW_HOME, OPENCLAW_WORKSPACE_DIR: env.OPENCLAW_WORKSPACE_DIR}'")
+fi
+AGENT_ROSTER=$(run_target "cat $(q "$TARGET_CONFIG")" |
+  jq --arg stateDir "$TARGET_DIR" --argjson environment "$AGENT_ENV" '{stateDir: $stateDir, host: {agents, env}, environment: $environment}' |
+  installer_config describe-agents 'type == "array" and length > 0') || { error "Die Agenten aus openclaw.json sind nicht lesbar."; exit 1; }
 AGENT_LIST=()
 while IFS= read -r agent; do
-  [[ -n "$agent" ]] && AGENT_LIST+=("$agent")
-done <<< "$AGENTS_JSON"
+  AGENT_LIST+=("$agent")
+done < <(jq -r '.[].id' <<< "$AGENT_ROSTER")
 
-if [[ ${#AGENT_LIST[@]} -eq 0 ]]; then
+if jq -e '.[0].assumed' <<< "$AGENT_ROSTER" >/dev/null; then
   warn "Keine Agenten in openclaw.json gefunden. Nur Main-Agent wird angenommen."
-  AGENT_LIST=("main")
 fi
 
 info "Gefundene Agenten: ${AGENT_LIST[*]}"
 
-# Workspace-Pfade ermitteln
+# Ohne bekannten Workspace bleibt der Eintrag leer. Die folgenden Schritte lassen
+# den Workspace dieses Agenten dann aus.
 declare -A WORKSPACE_MAP
 for agent in "${AGENT_LIST[@]}"; do
-  ws=$(run_target "jq -r --arg agent '$agent' 'if (.agents.list? | type) == \"array\" then (.agents.list[]? | select(.id == \$agent) | .workspace // empty) else (.agents[\$agent].workspace // empty) end' '$TARGET_CONFIG' 2>/dev/null || echo ''")
-  if [[ -z "$ws" || "$ws" == "null" ]]; then
-    ws="$TARGET_DIR/workspace"
-    [[ "$agent" != "main" ]] && ws="${ws}-${agent}"
-  fi
+  agent_info=$(jq -c --arg agent "$agent" '[.[] | select(.id == $agent)][0]' <<< "$AGENT_ROSTER")
+  ws=$(jq -r '.workspace // empty' <<< "$agent_info")
   WORKSPACE_MAP["$agent"]="$ws"
+  if [[ -z "$ws" ]]; then
+    warn "  $agent: Der Workspace aus openclaw.json ist hier nicht auflösbar ($(jq -r '.problem' <<< "$agent_info")). Ordner, SOUL.md und AGENTS.md dieses Agenten werden ausgelassen."
+    continue
+  fi
   info "  $agent → $ws"
+  previous=$(jq -r '.previous // empty' <<< "$agent_info")
+  if [[ -n "$previous" && -n "$(run_target "[ $(q "$previous") -ef $(q "$ws") ] || ls -A $(q "$previous") 2>/dev/null || true")" ]]; then
+    warn "  $agent: Frühere Installationen nutzten $previous. OpenClaw liest $ws. Der alte Ordner bleibt unverändert, übernimm seinen Inhalt bei Bedarf selbst."
+  fi
 done
 
 # ─── Schritt 2b: Snapshot erstellen ──────────────────────────────────────────
@@ -1306,23 +1899,100 @@ done
 step "Schritt 2b: LanceDB-Snapshot"
 
 SNAPSHOT_DIR="$TARGET_DIR/memory/.snapshots"
-SNAP_FILE="$SNAPSHOT_DIR/lancedb-$(date +%Y%m%d-%H%M%S).tar.gz"
-LANCEDB_DIR="$TARGET_DIR/memory/lancedb-namespaced"
+# Snapshot und Sicherung der Config gehören zusammen: --rollback erkennt das am Zeitstempel.
+STAMP=$(date +%Y%m%d-%H%M%S)
+SNAP_FILE="$SNAPSHOT_DIR/lancedb-$STAMP.tar.gz"
+CONFIG_BACKUP="$TARGET_CONFIG.bak.$STAMP"
+back_up_config() {
+  UNFINISHED_FILES+=("$CONFIG_BACKUP.partial")
+  run_target "cp $(q "$TARGET_CONFIG") $(q "$CONFIG_BACKUP.partial") && mv $(q "$CONFIG_BACKUP.partial") $(q "$CONFIG_BACKUP")"
+}
 
-LANCEDB_EXISTS=$(run_target "test -d '$LANCEDB_DIR' && echo yes || echo no" 2>/dev/null)
-
-if [[ "$LANCEDB_EXISTS" == "yes" ]]; then
+if [[ -z "$SNAPSHOT_ROOT" ]]; then
+  warn "Kein Snapshot: Der Speicherort ist unbekannt oder enthält den Snapshot-Ordner selbst (${STORE_ROOT:-nicht auflösbar}). Sichere ihn getrennt."
+elif run_target "test -d $(q "$SNAPSHOT_ROOT")"; then
+  # tar würde statt des Speichers nur einen Link darauf sichern.
+  SNAPSHOT_SOURCE=$(run_target "cd $(q "$SNAPSHOT_ROOT") && pwd -P" </dev/null)
+  # Namespaces, Pools und Neo können außerhalb des Speichers liegen.
+  SAVED_PLACES='[]'
+  while IFS=$'\t' read -r key path; do
+    [[ -n "$key" ]] && run_target "test -d $(q "$path")" </dev/null || continue
+    SAVED_PLACES=$(jq -c --arg key "$key" --arg path "$path" --arg prefix "lancedb-$STAMP.place-" '. + [{key: $key, path: $path, file: "\($prefix)\(length + 1).tgz"}]' <<< "$SAVED_PLACES")
+  done < <(jq -r '.places[] | "\(.key)\t\(.path)"' <<< "$STORE_CONTENT")
+  PLACES_PROBLEM=$(jq -r '.problem // empty' <<< "$STORE_CONTENT")
+  if [[ -n "$PLACES_PROBLEM" ]]; then
+    warn "Der Snapshot enthält nur $SNAPSHOT_ROOT. Was sonst zum Speicher gehört, ist unklar ($PLACES_PROBLEM). Sichere Namespaces, gemeinsame Pools und Neo getrennt."
+  fi
   if [[ "$DRY_RUN" == "1" ]]; then
-    dryrun "mkdir -p '$SNAPSHOT_DIR' && tar -czf '$SNAP_FILE' -C '$TARGET_DIR/memory' lancedb-namespaced"
+    dryrun "mkdir -p '$SNAPSHOT_DIR' && tar -czf '$SNAP_FILE' -C '$(dirname "$SNAPSHOT_SOURCE")' '$(basename "$SNAPSHOT_SOURCE")'"
+    while IFS= read -r path; do
+      [[ -z "$path" ]] || dryrun "Würde ebenso '$path' sichern"
+    done < <(jq -r '.[].path' <<< "$SAVED_PLACES")
   else
-    run_target "mkdir -p '$SNAPSHOT_DIR'"
-    run_target "tar -czf '$SNAP_FILE' -C '$TARGET_DIR/memory' lancedb-namespaced"
+    run_target "mkdir -p $(q "$SNAPSHOT_DIR")"
+    LEFTOVER_SNAPSHOTS=$(run_target "ls $(q "$SNAPSHOT_DIR")/*.partial 2>/dev/null || true" </dev/null)
+    if [[ -n "$LEFTOVER_SNAPSHOTS" ]]; then
+      warn "Unvollständige Snapshots früherer Läufe. Läuft gerade kein anderer Installer, kannst du sie löschen:"
+      printf '    %s\n' "$LEFTOVER_SNAPSHOTS"
+    fi
+    SNAPSHOT_FAILED=0
+    UNFINISHED_FILES+=("$SNAP_FILE.partial" "${SNAP_FILE%.tar.gz}.store" "${SNAP_FILE%.tar.gz}.json" "$CONFIG_BACKUP")
+    while IFS=$'\t' read -r file path; do
+      [[ -n "$file" ]] || continue
+      UNFINISHED_FILES+=("$SNAPSHOT_DIR/$file")
+      run_target "tar -czf $(q "$SNAPSHOT_DIR/$file") -C $(q "$path") ." </dev/null || { SNAPSHOT_FAILED=1; break; }
+    done < <(jq -r '.[] | "\(.file)\t\(.path)"' <<< "$SAVED_PLACES")
+    write_target_file "${SNAP_FILE%.tar.gz}.json" "$(jq -c --argjson places "$SAVED_PLACES" --arg folder "$(basename "$SNAPSHOT_SOURCE")" '{folder: $folder, activeGeneration, places: $places, excluded: (.excluded // [])}' <<< "$STORE_CONTENT")"
+    # --rollback nimmt memory/lancedb-namespaced an, wenn nichts anderes danebensteht.
+    if [[ "$SNAPSHOT_ROOT" != "$TARGET_STORE" ]]; then
+      write_target_file "${SNAP_FILE%.tar.gz}.store" "$SNAPSHOT_ROOT"
+    fi
+    # Ist memory selbst der Speicher, liegen die Snapshots und die Liste der Löschungen darin.
+    FOREIGN=""
+    if same_target_path "$SNAPSHOT_ROOT" "$TARGET_DIR/memory"; then
+      for name in .snapshots _tombstones; do
+        FOREIGN+=" --exclude=$(q "$(basename "$SNAPSHOT_SOURCE")/$name")"
+      done
+    fi
+    # mediaSpace.storage.snapshot: false. Ein Rollback lässt diese Ordner stehen.
+    while IFS= read -r name; do
+      [[ -z "$name" ]] || FOREIGN+=" --exclude=$(q "$(basename "$SNAPSHOT_SOURCE")/$name")"
+    done < <(jq -r '.excluded[]?' <<< "$STORE_CONTENT")
+    if [[ "$SNAPSHOT_FAILED" == "1" ]] ||
+      ! run_target "tar -czf $(q "$SNAP_FILE.partial") $FOREIGN -C $(q "$(dirname "$SNAPSHOT_SOURCE")") $(q "$(basename "$SNAPSHOT_SOURCE")")"; then
+      error "Der Snapshot des Speichers ist fehlgeschlagen, der Grund steht darüber. Meist schreibt der laufende Gateway gerade hinein, oder der Platz reicht nicht."
+      if [[ "$IS_REMOTE" == "1" ]]; then
+        error "Stoppe den Gateway mit: ssh $SSH_HOST 'systemctl --user stop openclaw-gateway.service'"
+      else
+        error "Stoppe den Gateway mit: systemctl --user stop openclaw-gateway.service"
+      fi
+      error "Starte danach den Installer erneut. Plugin, openclaw.json und Speicher sind unverändert."
+      exit 1
+    fi
+    back_up_config
+    # Mit dem Umbenennen gelten Snapshot, Ortsangabe und Sicherung zusammen.
+    UNFINISHED_FILES=("$SNAP_FILE.partial")
+    run_target "mv $(q "$SNAP_FILE.partial") $(q "$SNAP_FILE")"
+    UNFINISHED_FILES=()
     ok "Snapshot erstellt: $SNAP_FILE"
+    while IFS= read -r path; do
+      [[ -z "$path" ]] || info "Darin enthalten ist auch $path."
+    done < <(jq -r '.[].path' <<< "$SAVED_PLACES")
+    LINKS=$(run_target "find $(q "$SNAPSHOT_ROOT")/ -type l 2>/dev/null || true" </dev/null | sed 's|//|/|' | grep -vxF -f <(jq -r '.[].path' <<< "$SAVED_PLACES"; echo "$SNAPSHOT_ROOT") || true)
+    [[ -z "$LINKS" ]] || warn "Symbolische Links im Speicher. Ihre Ziele enthält der Snapshot nicht: $(head -5 <<< "$LINKS" | paste -sd ' ' -)"
     # Alte Snapshots aufräumen — max. 5 behalten
-    run_target "ls -t '$SNAPSHOT_DIR'/*.tar.gz 2>/dev/null | tail -n +6 | xargs rm -f 2>/dev/null || true"
+    run_target "ls -t $(q "$SNAPSHOT_DIR")/*.tar.gz 2>/dev/null | tail -n +6 | while IFS= read -r old; do rm -f -- \"\$old\" \"\${old%.tar.gz}.store\" \"\${old%.tar.gz}.json\" \"\${old%.tar.gz}\".place-*.tgz; done || true"
   fi
 else
-  info "Keine bestehende LanceDB gefunden — kein Snapshot nötig (Erstinstallation)."
+  if [[ "$PLUGIN_IN_USE" == "0" ]]; then
+    info "Keine bestehende LanceDB gefunden — kein Snapshot nötig (Erstinstallation)."
+  else
+    info "Unter $SNAPSHOT_ROOT liegt noch kein Speicher, deshalb gibt es keinen Snapshot."
+  fi
+fi
+if [[ "$DRY_RUN" == "0" ]]; then
+  run_target "test -f $(q "$CONFIG_BACKUP")" || back_up_config
+  info "Sicherung von openclaw.json: $CONFIG_BACKUP"
 fi
 
 # ─── Schritt 3: Plugins kopieren ──────────────────────────────────────────────
@@ -1332,7 +2002,7 @@ step "Schritt 3: Plugins kopieren"
 EXTENSIONS_DIR="$TARGET_DIR/extensions"
 
 if [[ "$DRY_RUN" == "0" ]]; then
-  run_target "mkdir -p '$EXTENSIONS_DIR'"
+  run_target "mkdir -p $(q "$EXTENSIONS_DIR")"
 fi
 
 info "Kopiere memory-lancedb-namespaced..."
@@ -1360,8 +2030,8 @@ FEATURE_CRON_SCRIPT="$EXTENSIONS_DIR/memory-lancedb-namespaced/scripts/setup-fea
 if [[ "$DRY_RUN" == "1" ]]; then
   dryrun "Würde Feature-Cron-Plan anzeigen: node '$FEATURE_CRON_SCRIPT' --dry-run"
 else
-  if run_target "test -f '$FEATURE_CRON_SCRIPT'"; then
-    run_target "node '$FEATURE_CRON_SCRIPT' --dry-run" || true
+  if run_target "test -f $(q "$FEATURE_CRON_SCRIPT")"; then
+    run_target "$(target_openclaw_env) node $(q "$FEATURE_CRON_SCRIPT") --dry-run" || true
     info "Hinweis: Nach dem Gateway-Neustart aktivieren mit:"
     info "  node '$FEATURE_CRON_SCRIPT'  (oder: /plur1bus setup crons)"
   else
@@ -1374,7 +2044,9 @@ fi
 step "Schritt 4: openclaw.json patchen"
 
 if [[ "$KEEP_EXISTING_MEMORY_CONFIG" == "1" ]]; then
-  PLUGIN_CONFIG="$EXISTING_PLUGIN_ENTRY"
+  # Der Speicher, den der Installer sichert und nennt, muss auch der des Plugins sein.
+  PLUGIN_CONFIG=$(jq --arg store "$STORE_ROOT" '
+    if $store == "" or (.config?.baseDbPath? // "" | tostring | test("\\S")) then . else .config.baseDbPath = $store end' <<< "$EXISTING_PLUGIN_ENTRY")
 else
   # Reranker-Block aufbauen
   case "$RERANKER_PROVIDER" in
@@ -1431,52 +2103,56 @@ else
   OBSIDIAN_VAULT_PATH=""
   OBSIDIAN_BRIDGE_ENABLED="true"
   declare -a FOUND_VAULTS=()
-  for probe_root in "$HOME/Documents" "$HOME/Obsidian" "$HOME"; do
-    [[ -d "$probe_root" ]] || continue
+  # Der Vault liegt beim Gateway, also auf dem Ziel.
+  for probe_root in "$TARGET_HOME/Documents" "$TARGET_HOME/Obsidian" "$TARGET_HOME"; do
     while IFS= read -r marker; do
       [[ -n "$marker" ]] || continue
       FOUND_VAULTS+=("$(dirname "$(dirname "$marker")")")
-    done < <(find "$probe_root" -maxdepth 3 -type f \
-      \( -name app.json -o -name workspace.json \) -path '*/.obsidian/*' 2>/dev/null | head -20)
+    done < <(run_target "[ ! -d $(q "$probe_root") ] || find $(q "$probe_root") -maxdepth 3 -type f \
+      \( -name app.json -o -name workspace.json \) -path '*/.obsidian/*' 2>/dev/null | head -20" </dev/null)
   done
   # Duplikate entfernen, Reihenfolge erhalten
   if ((${#FOUND_VAULTS[@]} > 0)); then
     mapfile -t FOUND_VAULTS < <(printf '%s\n' "${FOUND_VAULTS[@]}" | awk '!seen[$0]++')
   fi
 
+  VAULT_CHOICES=("new" "skip")
+  VAULT_QUESTION="new=neuen anlegen, skip=Bridge aus"
   if ((${#FOUND_VAULTS[@]} > 0)); then
     info "Obsidian erkannt. Gefundene Vaults:"
     for idx in "${!FOUND_VAULTS[@]}"; do
       printf '    [%d] %s\n' "$((idx + 1))" "${FOUND_VAULTS[$idx]}"
     done
-    prompt_choice OBSIDIAN_VAULT_MODE \
-      "Obsidian-Vault: existing=vorhandenen nutzen, new=neuen anlegen, skip=Bridge aus" \
-      "existing" "existing" "new" "skip"
+    VAULT_CHOICES=("existing" "${VAULT_CHOICES[@]}")
+    VAULT_QUESTION="existing=vorhandenen nutzen, $VAULT_QUESTION"
   else
     info "Kein Obsidian-Vault gefunden."
-    prompt_choice OBSIDIAN_VAULT_MODE \
-      "Obsidian-Vault: new=neuen anlegen, skip=Bridge aus" \
-      "new" "new" "skip"
   fi
+  if [[ "$MEMORY_CONFIG_MODE" == "reconfigure" ]]; then
+    VAULT_CHOICES=("keep" "${VAULT_CHOICES[@]}")
+    VAULT_QUESTION="keep=Einstellungen der Bridge unverändert lassen, $VAULT_QUESTION"
+  fi
+  prompt_choice OBSIDIAN_VAULT_MODE "Obsidian-Vault: $VAULT_QUESTION" "${VAULT_CHOICES[0]}" "${VAULT_CHOICES[@]}"
 
   case "$OBSIDIAN_VAULT_MODE" in
+    keep)
+      KEEP_OBSIDIAN=1
+      ;;
     existing)
       if ((${#FOUND_VAULTS[@]} == 1)); then
         OBSIDIAN_VAULT_PATH="${FOUND_VAULTS[0]}"
       else
-        prompt_input OBSIDIAN_VAULT_PATH "Pfad des zu nutzenden Vaults" "${FOUND_VAULTS[0]}"
+        prompt_vault_path "Nummer oder Pfad des zu nutzenden Vaults" "${FOUND_VAULTS[@]}"
       fi
       ;;
     new)
-      prompt_input OBSIDIAN_VAULT_PATH "Pfad fuer den neuen Vault" "$HOME/Documents/PLUR1BUS"
+      prompt_vault_path "Pfad fuer den neuen Vault" "$TARGET_HOME/Documents/PLUR1BUS"
       if [[ "$DRY_RUN" == "1" ]]; then
         dryrun "Würde Vault anlegen: $OBSIDIAN_VAULT_PATH"
       elif [[ -n "$OBSIDIAN_VAULT_PATH" ]]; then
-        mkdir -p "$OBSIDIAN_VAULT_PATH/.obsidian"
-        if [[ ! -f "$OBSIDIAN_VAULT_PATH/.obsidian/app.json" ]]; then
-          printf '{\n  "attachmentFolderPath": "attachments"\n}\n' \
-            > "$OBSIDIAN_VAULT_PATH/.obsidian/app.json"
-        fi
+        vault_settings=$(q "$OBSIDIAN_VAULT_PATH/.obsidian/app.json")
+        run_target "mkdir -p $(q "$OBSIDIAN_VAULT_PATH/.obsidian") && { [ -f $vault_settings ] ||
+          printf '{\\n  \"attachmentFolderPath\": \"attachments\"\\n}\\n' > $vault_settings; }" </dev/null
         info "Vault angelegt: $OBSIDIAN_VAULT_PATH"
       fi
       ;;
@@ -1526,7 +2202,7 @@ else
     --arg embedding_local_query_prefix "$EMBEDDING_LOCAL_QUERY_PREFIX" \
     --arg embedding_local_passage_prefix "$EMBEDDING_LOCAL_PASSAGE_PREFIX" \
     --arg embedding_local_cache_dir "$EMBEDDING_LOCAL_CACHE_DIR" \
-    --arg db_path "${EXISTING_BASE_DB_PATH:-$TARGET_DIR/memory/lancedb-namespaced}" \
+    --arg db_path "${STORE_ROOT:-$TARGET_STORE}" \
     --argjson obsidian_workspaces "$OBSIDIAN_WORKSPACES_JSON" \
     --argjson obsidian_enabled "$OBSIDIAN_BRIDGE_ENABLED" \
     --argjson reranker "$RERANKER_BLOCK" \
@@ -1601,15 +2277,27 @@ else
       } | if $model_preparation == null then . else . + {"modelPreparation": $model_preparation} end)
     }')
 fi
+if [[ "$MEMORY_CONFIG_MODE" == "reconfigure" ]]; then
+  # Grundlage ist der bestehende Eintrag, der neue liefert nur die Antworten.
+  RECONFIGURE_INPUT=$(jq --slurpfile old <(printf '%s' "$EXISTING_PLUGIN_ENTRY") --arg store "$STORE_ROOT" \
+    --argjson agents "$AGENT_ROSTER" \
+    --arg embedding "$KEEP_EMBEDDING" --arg reranker "$KEEP_RERANKER" --arg obsidianBridge "$KEEP_OBSIDIAN" '
+    {existing: $old[0], selected: ., storeRoot: $store, folders: [$agents[].workspace // empty],
+     keep: ($ARGS.named | with_entries(select(.value == "1")) | keys)}' <<< "$PLUGIN_CONFIG")
+  if ! PLUGIN_CONFIG=$(HOME="${TARGET_HOME:-$HOME}" installer_config reconfigure-plugin-entry "$PLUGIN_ENTRY_CONDITION" <<< "$RECONFIGURE_INPUT"); then
+    error "Mit dieser Auswahl würde das Plugin nicht starten, der Grund steht darüber. openclaw.json ist unverändert."
+    exit 1
+  fi
+  while IFS= read -r kept_id; do
+    info "Ein Agent arbeitet in dem Ordner, der bisher als Vault zur Workspace-ID '$kept_id' gehörte. Damit seine geteilten Karten und Freigaben gültig bleiben, steht die Zuordnung jetzt in neo.workspaces."
+  done < <(jq -r --slurpfile old <(printf '%s' "$EXISTING_PLUGIN_ENTRY") \
+    '(.config.neo.workspaces // []) - ($old[0].config.neo.workspaces // []) | .[].workspaceKey' <<< "$PLUGIN_CONFIG")
+fi
 
 PLUGIN_POLICY_INPUT=$(jq --arg mode "$FEATURE_POLICY_MODE" '{pluginEntry: ., mode: $mode}' <<< "$PLUGIN_CONFIG")
-PLUGIN_CONFIG=$(node "$INSTALLER_CONFIG_HELPER" complete-plugin-entry --stdin <<< "$PLUGIN_POLICY_INPUT")
-# Bei einer Neukonfiguration der Embeddings gelten die bisherigen Reminder-
-# Einstellungen weiter. Eine lokale Modellwahl schreibt erst der Gateway.
-EXISTING_REMINDERS=$(jq '.config.reminders // null' <<< "$EXISTING_PLUGIN_ENTRY")
-if [[ "$EXISTING_REMINDERS" != "null" ]]; then
-  PLUGIN_CONFIG=$(jq --slurpfile old <(printf '%s' "$EXISTING_REMINDERS") \
-    '.config.reminders = ((.config.reminders // {}) * $old[0])' <<< "$PLUGIN_CONFIG")
+if ! PLUGIN_CONFIG=$(HOME="${TARGET_HOME:-$HOME}" installer_config complete-plugin-entry "$PLUGIN_ENTRY_CONDITION" <<< "$PLUGIN_POLICY_INPUT"); then
+  error "Mit dieser Konfiguration würde das Plugin nicht starten, der Grund steht darüber. openclaw.json ist unverändert."
+  exit 1
 fi
 if [[ "$DRY_RUN" == "0" && ( "$REMINDER_MODEL" == "jev" || "$REMINDER_MODEL" == "parser" ) ]]; then
   REMINDER_CONFIG=$(jq '.config.reminders // {}' <<< "$PLUGIN_CONFIG" | patch_reminder_settings)
@@ -1631,58 +2319,86 @@ FINAL_FEATURE_PLAN_INPUT=$(jq -n \
     installLogContent: $log,
     mode: $mode
   }')
-FEATURE_UPDATE_PLAN=$(node "$INSTALLER_CONFIG_HELPER" feature-plan --stdin <<< "$FINAL_FEATURE_PLAN_INPUT")
+FEATURE_UPDATE_PLAN=$(installer_config feature-plan <<< "$FINAL_FEATURE_PLAN_INPUT")
+
+# OpenClaw lädt genau ein Speicher-Plugin, das in plugins.slots.memory. Frühere
+# Installer trugen dort memory-core ein und schlossen PLUR1BUS damit aus.
+SWITCH_MEMORY_SLOT=0
+if [[ "$EXISTING_MEMORY_SLOT" =~ [^[:space:]] && "$EXISTING_MEMORY_SLOT" != "$PLUGIN_ID" ]]; then
+  slot_default="n"
+  [[ "$EXISTING_MEMORY_SLOT" != "memory-core" ]] || slot_default="y"
+  warn "plugins.slots.memory steht auf '$EXISTING_MEMORY_SLOT'. OpenClaw lädt nur dieses Speicher-Plugin, PLUR1BUS bliebe aus."
+  # Ohne Rückfrage bleibt die Wahl bestehen, die Abschlussmeldung nennt den Befehl.
+  if [[ "$NON_INTERACTIVE" == "0" && "$DRY_RUN" == "0" ]] && confirm "Auf $PLUGIN_ID umstellen?" "$slot_default"; then
+    SWITCH_MEMORY_SLOT=1
+  fi
+fi
 
 # Lokaler jq-Patch mit dem fertigen Plugin-Eintrag als Objekt
 JQ_PATCH=$(cat <<'JQEOF'
-# Plugin-Entry + Allow-Eintrag + Slots
-.plugins.allow = ((.plugins.allow // []) | if index("memory-lancedb-namespaced") then . else . + ["memory-lancedb-namespaced"] end)
-| .plugins.slots.memory = (.plugins.slots.memory // "memory-core")
+# Plugin-Entry + Slot. Eine leere plugins.allow lässt alles zu, eine neue Liste
+# würde alle anderen Plugins sperren. Deshalb nur eine vorhandene ergänzen.
+if ((.plugins.allow // []) | length > 0 and index("memory-lancedb-namespaced") == null) then .plugins.allow += ["memory-lancedb-namespaced"] else . end
+| if ((.plugins.slots.memory // "") | test("^\\s*$")) then .plugins.slots.memory = "memory-lancedb-namespaced" else . end
 | .plugins.entries["memory-lancedb-namespaced"] = $plugin_config
 JQEOF
 )
+[[ "$SWITCH_MEMORY_SLOT" == "0" ]] || JQ_PATCH+=$'\n| .plugins.slots.memory = "memory-lancedb-namespaced"'
+
+if ! jq -e "$PLUGIN_ENTRY_CONDITION" <<< "$PLUGIN_CONFIG" >/dev/null 2>&1; then
+  error "Der neue Plugin-Eintrag ist unvollständig. openclaw.json ist unverändert."
+  exit 1
+fi
+
+# Nur Namen, denn unter den Einstellungen sind Schlüssel.
+if [[ "$EXISTING_PLUGIN_ENTRY" != "null" && -n "$EXISTING_PLUGIN_ENTRY" ]]; then
+  ENTRY_CHANGES=$(jq --slurpfile old <(printf '%s' "$EXISTING_PLUGIN_ENTRY") '{before: $old[0], after: .}' <<< "$PLUGIN_CONFIG" |
+    installer_config compare-plugin-entries)
+  info "Einstellungen von PLUR1BUS, die sich ändern: $(jq -r '.changed | if length == 0 then "keine" else join(", ") end' <<< "$ENTRY_CHANGES")"
+  info "Unverändert bleiben: $(jq -r '.kept | if length == 0 then "keine" else join(", ") end' <<< "$ENTRY_CHANGES")"
+fi
 
 if [[ "$DRY_RUN" == "1" ]]; then
   dryrun "Würde openclaw.json mit Plugin-Config patchen"
-  dryrun "  - plugins.allow += memory-lancedb-namespaced"
-  dryrun "  - plugins.slots.memory bleibt '${EXISTING_MEMORY_SLOT:-memory-core}'"
+  dryrun "  - eine vorhandene plugins.allow wird um memory-lancedb-namespaced ergänzt, eine neue nicht angelegt"
+  if [[ "$EXISTING_MEMORY_SLOT" =~ [^[:space:]] ]]; then
+    dryrun "  - plugins.slots.memory bleibt ohne Rückfrage '$EXISTING_MEMORY_SLOT'"
+  else
+    dryrun "  - plugins.slots.memory wird '$PLUGIN_ID'"
+  fi
   dryrun "  - kein Backend-Wechsel: bestehende Legacy-Backends bleiben unverändert"
   dryrun "  - hooks.allowConversationAccess=true wird verbindlich sichergestellt; sonstige explizite Hooks bleiben erhalten"
   if [[ "$KEEP_EXISTING_MEMORY_CONFIG" == "1" ]]; then
     dryrun "  - bestehende Memory-Provider- und Embedding-Einstellungen übernehmen"
+  elif [[ "$MEMORY_CONFIG_MODE" == "reconfigure" ]]; then
+    dryrun "  - am bestehenden Eintrag ändern sich nur die oben genannten Einstellungen"
   else
-    dryrun "  - plugins.entries.memory-lancedb-namespaced wird aus User-Auswahl neu geschrieben"
+    dryrun "  - plugins.entries.memory-lancedb-namespaced wird aus deiner Auswahl neu angelegt"
   fi
 else
-  # Backup erstellen
-  run_target "cp '$TARGET_CONFIG' '${TARGET_CONFIG}.bak.$(date +%Y%m%d-%H%M%S)'"
-  info "Backup erstellt: ${TARGET_CONFIG}.bak.*"
-
   # Config patchen (lokal: via jq + tmpfile, remote: via node inline)
   if [[ "$IS_REMOTE" == "1" ]]; then
     # Remote: Sende Plugin-Config als JSON, wende Patch via node.js an
     PLUGIN_CONFIG_ESCAPED=$(echo "$PLUGIN_CONFIG" | jq -c .)
-    ssh "$SSH_HOST" node --input-type=module << NODEOF
-import { readFileSync, writeFileSync } from 'fs';
-const cfg = JSON.parse(readFileSync('${TARGET_CONFIG}', 'utf8'));
+    NEW_CONFIG=$(ssh "$SSH_HOST" node --input-type=module << NODEOF
+import { readFileSync } from 'fs';
+const cfg = JSON.parse(readFileSync($(json_string "$TARGET_CONFIG"), 'utf8'));
 const plugin = ${PLUGIN_CONFIG_ESCAPED};
 cfg.plugins = cfg.plugins || {};
-cfg.plugins.allow = cfg.plugins.allow || [];
-if (!cfg.plugins.allow.includes('memory-lancedb-namespaced'))
+if (cfg.plugins.allow?.length > 0 && !cfg.plugins.allow.includes('memory-lancedb-namespaced'))
   cfg.plugins.allow.push('memory-lancedb-namespaced');
 cfg.plugins.slots = cfg.plugins.slots || {};
-cfg.plugins.slots.memory = cfg.plugins.slots.memory || 'memory-core';
+if ('${SWITCH_MEMORY_SLOT}' === '1' || !cfg.plugins.slots.memory?.trim()) cfg.plugins.slots.memory = 'memory-lancedb-namespaced';
 cfg.plugins.entries = cfg.plugins.entries || {};
 cfg.plugins.entries['memory-lancedb-namespaced'] = plugin;
-writeFileSync('${TARGET_CONFIG}', JSON.stringify(cfg, null, 2) + '\n', 'utf8');
-console.log('patched');
+console.log(JSON.stringify(cfg, null, 2));
 NODEOF
+    )
+    write_target_config "$NEW_CONFIG"
   else
     # Lokal: via jq
-    TMPFILE=$(mktemp)
-    jq --slurpfile plugin_entries <(printf '%s' "$PLUGIN_CONFIG") \
-      "\$plugin_entries[0] as \$plugin_config | $JQ_PATCH" \
-      "$TARGET_CONFIG" > "$TMPFILE" && mv "$TMPFILE" "$TARGET_CONFIG"
+    patch_local_config --slurpfile plugin_entries <(printf '%s' "$PLUGIN_CONFIG") \
+      "\$plugin_entries[0] as \$plugin_config | $JQ_PATCH"
   fi
   ok "openclaw.json gepatcht"
 fi
@@ -1697,15 +2413,19 @@ if [[ "$USE_ACTIVE_MEMORY" == "y" ]]; then
   else
     ACTIVE_MEMORY_MODEL="${DEFAULT_CHAT_MODEL:-}"
     ACTIVE_MEMORY_FALLBACK="${DEFAULT_CHAT_FALLBACK:-}"
+    if [[ "$ACTIVE_MEMORY_MODE" == "reconfigure" ]]; then
+      ACTIVE_MEMORY_MODEL=$(jq -r '.config?.model? // empty | strings' <<< "$EXISTING_ACTIVE_MEMORY_ENTRY")
+      ACTIVE_MEMORY_FALLBACK=$(jq -r '.config?.modelFallback? // empty | strings' <<< "$EXISTING_ACTIVE_MEMORY_ENTRY")
+    fi
     prompt_input ACTIVE_MEMORY_MODEL "ActiveMemory Modell (leer = OpenClaw default)" "$ACTIVE_MEMORY_MODEL"
     prompt_input ACTIVE_MEMORY_FALLBACK "ActiveMemory Fallback-Modell (leer = keiner)" "$ACTIVE_MEMORY_FALLBACK"
 
-    AGENTS_JSON_ARR=$(printf '"%s",' "${AGENT_LIST[@]}" | sed 's/,$//')
     ACTIVE_MEMORY_CONFIG=$(jq -n \
-      --argjson agents "[$AGENTS_JSON_ARR]" \
+      --argjson existing "$EXISTING_ACTIVE_MEMORY_ENTRY" \
+      --argjson agents "$(jq -c 'map(.id)' <<< "$AGENT_ROSTER")" \
       --arg model "$ACTIVE_MEMORY_MODEL" \
       --arg fallback "$ACTIVE_MEMORY_FALLBACK" \
-      '{
+      'if $existing != null then $existing | .enabled = true | .config.enabled = true else {
         "enabled": true,
         "config": {
           "enabled": true,
@@ -1718,7 +2438,7 @@ if [[ "$USE_ACTIVE_MEMORY" == "y" ]]; then
           "persistTranscripts": false,
           "logging": true
         }
-      }
+      } end
       | if $model != "" then .config.model = $model else . end
       | if $fallback != "" then .config.modelFallback = $fallback else . end')
   fi
@@ -1727,33 +2447,33 @@ if [[ "$USE_ACTIVE_MEMORY" == "y" ]]; then
     if [[ "$KEEP_EXISTING_ACTIVE_MEMORY_CONFIG" == "1" ]]; then
       dryrun "Würde bestehende active-memory Config unverändert übernehmen"
     else
-      dryrun "Würde active-memory aus User-Auswahl konfigurieren"
+      dryrun "Würde active-memory aus deiner Auswahl konfigurieren; andere vorhandene Einstellungen bleiben"
     fi
   else
     if [[ "$IS_REMOTE" == "1" ]]; then
       ACTIVE_MEMORY_ESCAPED=$(echo "$ACTIVE_MEMORY_CONFIG" | jq -c .)
-      ssh "$SSH_HOST" node --input-type=module << NODEOF2
-import { readFileSync, writeFileSync } from 'fs';
-const cfg = JSON.parse(readFileSync('${TARGET_CONFIG}', 'utf8'));
+      NEW_CONFIG=$(ssh "$SSH_HOST" node --input-type=module << NODEOF2
+import { readFileSync } from 'fs';
+const cfg = JSON.parse(readFileSync($(json_string "$TARGET_CONFIG"), 'utf8'));
 const am = ${ACTIVE_MEMORY_ESCAPED};
 cfg.plugins = cfg.plugins || {};
-cfg.plugins.allow = cfg.plugins.allow || [];
-if (!cfg.plugins.allow.includes('active-memory'))
+if (cfg.plugins.allow?.length > 0 && !cfg.plugins.allow.includes('active-memory'))
   cfg.plugins.allow.push('active-memory');
 cfg.plugins.entries = cfg.plugins.entries || {};
 cfg.plugins.entries['active-memory'] = am;
-writeFileSync('${TARGET_CONFIG}', JSON.stringify(cfg, null, 2) + '\n', 'utf8');
-console.log('active-memory patched');
+console.log(JSON.stringify(cfg, null, 2));
 NODEOF2
+      )
+      write_target_config "$NEW_CONFIG"
     else
-      TMPFILE=$(mktemp)
-      jq --argjson am "$ACTIVE_MEMORY_CONFIG" \
-        '.plugins.allow = ((.plugins.allow // []) | if index("active-memory") then . else . + ["active-memory"] end)
-         | .plugins.entries["active-memory"] = $am' \
-        "$TARGET_CONFIG" > "$TMPFILE" && mv "$TMPFILE" "$TARGET_CONFIG"
+      patch_local_config --argjson am "$ACTIVE_MEMORY_CONFIG" \
+        'if ((.plugins.allow // []) | length > 0 and index("active-memory") == null) then .plugins.allow += ["active-memory"] else . end
+         | .plugins.entries["active-memory"] = $am'
     fi
-    ok "ActiveMemory-Plugin konfiguriert (${#AGENT_LIST[@]} Agenten)"
-    info "  queryMode=recent, promptStyle=balanced, timeout=20s, maxSummaryChars=220"
+    ok "ActiveMemory-Plugin konfiguriert"
+    if [[ "$ACTIVE_MEMORY_MODE" == "yes" ]]; then
+      info "  ${#AGENT_LIST[@]} Agenten, queryMode=recent, promptStyle=balanced, timeout=20s, maxSummaryChars=220"
+    fi
   fi
 else
   info "ActiveMemory übersprungen (nicht aktiviert oder OpenClaw < 4.10)"
@@ -1764,11 +2484,13 @@ fi
 step "Schritt 5: Verzeichnisse anlegen"
 
 if [[ "$DRY_RUN" == "0" ]]; then
-  run_target "mkdir -p '$TARGET_DIR/memory/lancedb-namespaced'"
+  [[ -n "$WRITER_ROOT" ]] || warn "Speicherordner werden nicht angelegt: Der Speicherort ist nicht auflösbar."
   for agent in "${AGENT_LIST[@]}"; do
-    run_target "mkdir -p '$TARGET_DIR/memory/lancedb-namespaced/$agent'"
-    run_target "mkdir -p '${WORKSPACE_MAP[$agent]}/memory'"
-    run_target "mkdir -p '${WORKSPACE_MAP[$agent]}/.adaptive-learning'"
+    [[ -z "$WRITER_ROOT" ]] || run_target "mkdir -p $(q "$WRITER_ROOT/$agent")"
+    if [[ -n "${WORKSPACE_MAP[$agent]}" ]]; then
+      run_target "mkdir -p $(q "${WORKSPACE_MAP[$agent]}/memory")"
+      run_target "mkdir -p $(q "${WORKSPACE_MAP[$agent]}/.adaptive-learning")"
+    fi
     ok "Verzeichnisse für Agent '$agent' angelegt"
   done
 else
@@ -1780,19 +2502,36 @@ fi
 step "Schritt 6: TTL-GC-Script installieren"
 
 TARGET_GC_SCRIPT="$TARGET_DIR/scripts/memory-gc.mjs"
-MAINTAIN_SRC="$SOURCE_DIR/scripts/maintain-knowledge-md.mjs"
-TARGET_MAINTAIN_SCRIPT="$TARGET_DIR/scripts/maintain-knowledge-md.mjs"
+
+# Maskiert einen Pfad für eine Crontab-Zeile. Sie läuft in /bin/sh, das $'…' aus
+# printf %q nicht kennt, und cron macht aus einem % ohne \ einen Zeilenumbruch.
+cron_quote() {
+  printf "'%s'" "$(sed -e "s/'/'\\\\''/g" -e 's/%/\\%/g' <<< "$1")"
+}
+
+# Der Node-Pfad des Ziels. cron sucht nur in /usr/bin und /bin. Ein fester Ort
+# überlebt ein Node-Update, den Pfad aus execPath gibt es danach oft nicht mehr.
+TARGET_NODE=$(run_target "node -e '
+  const fs = require(\"node:fs\");
+  const own = fs.realpathSync(process.execPath);
+  const fixed = [\"/usr/bin/node\", \"/usr/local/bin/node\", \"/opt/homebrew/bin/node\"];
+  console.log(fixed.find((path) => fs.existsSync(path) && fs.realpathSync(path) === own) ?? own);
+'" 2>/dev/null </dev/null | tail -n 1) || TARGET_NODE=""
+[[ "$TARGET_NODE" == /* ]] || TARGET_NODE=""
+CRON_LINE="0 3 * * * $(cron_quote "${TARGET_NODE:-/usr/bin/node}") $(cron_quote "$TARGET_GC_SCRIPT") >> $(cron_quote "$TARGET_DIR/logs/memory-gc.log") 2>&1"
 
 # GC-Script mit angepassten Pfaden erstellen
 GC_CONTENT=$(cat << GCEOF
 #!/usr/bin/env node
 // memory-gc.mjs — Purges expired LanceDB memories for all agents.
-// Run daily via system cron: 0 3 * * * root /usr/bin/node ${TARGET_GC_SCRIPT} >> /tmp/openclaw/memory-gc.log 2>&1
+// Optional daily job for the user crontab, added by the installer with --legacy-host-cron:
+// ${CRON_LINE}
 
-import { connect } from "${TARGET_DIR}/extensions/memory-lancedb-stock/node_modules/@lancedb/lancedb/dist/index.js";
+import { existsSync } from "node:fs";
+import { connect } from $(json_string "$TARGET_DIR/extensions/memory-lancedb-stock/node_modules/@lancedb/lancedb/dist/index.js");
 
-const BASE = "${TARGET_DIR}/memory/lancedb-namespaced";
-const AGENTS = [$(printf '"%s",' "${AGENT_LIST[@]}" | sed 's/,$//')]
+const BASE = $(json_string "$WRITER_ROOT");
+const AGENTS = $(jq -c 'map(.id)' <<< "$AGENT_ROSTER");
 const TABLE = "memories";
 
 const now = Date.now();
@@ -1802,6 +2541,11 @@ console.log(\`[memory-gc] \${new Date().toISOString()} — start\`);
 
 for (const agentId of AGENTS) {
   try {
+    // connect() would create the folder.
+    if (!existsSync(\`\${BASE}/\${agentId}\`)) {
+      console.log(\`[memory-gc] \${agentId}: no store, skipping\`);
+      continue;
+    }
     const db = await connect(\`\${BASE}/\${agentId}\`);
     const tableNames = await db.tableNames();
     if (!tableNames.includes(TABLE)) {
@@ -1824,10 +2568,12 @@ console.log(\`[memory-gc] done. total purged: \${totalPurged}\`);
 GCEOF
 )
 
-if [[ "$DRY_RUN" == "0" ]]; then
-  run_target "mkdir -p '$TARGET_DIR/scripts'"
+if [[ -z "$WRITER_ROOT" ]]; then
+  warn "GC-Script und Cron-Eintrag werden ausgelassen: Der Speicherort ist nicht auflösbar. Ein vorhandenes $TARGET_GC_SCRIPT bleibt unverändert; prüfe dort den Pfad in BASE."
+elif [[ "$DRY_RUN" == "0" ]]; then
+  run_target "mkdir -p $(q "$TARGET_DIR/scripts") $(q "$TARGET_DIR/logs")"
   write_target_file "$TARGET_GC_SCRIPT" "$GC_CONTENT"
-  run_target "chmod +x '$TARGET_GC_SCRIPT'"
+  run_target "chmod +x $(q "$TARGET_GC_SCRIPT")"
   ok "memory-gc.mjs erstellt: $TARGET_GC_SCRIPT"
 else
   dryrun "Würde $TARGET_GC_SCRIPT erstellen"
@@ -1835,19 +2581,23 @@ fi
 
 # Cron-Eintrag — Legacy User-Crontab. Im v4-Normalbetrieb übernehmen
 # OpenClaw-managed Agent-Crons/Plugin-Services die Wartung.
-CRON_LINE="0 3 * * * /usr/bin/node $TARGET_GC_SCRIPT >> /tmp/openclaw/memory-gc.log 2>&1"
+GC_CRON_ENTRIES=$(run_target "(crontab -l 2>/dev/null || true) | grep 'memory-gc' || true" </dev/null)
 
 if [[ "$LEGACY_HOST_CRON" != "1" ]]; then
   info "Legacy-User-Crontab wird nicht eingerichtet. OpenClaw-managed Crons/Plugin-Services bleiben Primärpfad."
   info "Bei Bedarf explizit erneut mit --legacy-host-cron ausführen."
+elif [[ -z "$WRITER_ROOT" ]]; then
+  : # oben gemeldet
 elif [[ "$DRY_RUN" == "1" ]]; then
   dryrun "Würde zu User-Crontab hinzufügen: $CRON_LINE"
 else
-  CRON_CHECK=$(run_target "(crontab -l 2>/dev/null || true) | grep -q 'memory-gc' && echo found || echo missing")
-  if [[ "$CRON_CHECK" == "found" ]]; then
+  if [[ -n "$GC_CRON_ENTRIES" ]]; then
     warn "Cron-Eintrag 'memory-gc' in User-Crontab bereits vorhanden — übersprungen."
+  elif [[ -z "$TARGET_NODE" ]]; then
+    warn "Kein Cron-Eintrag: Der Pfad von Node auf dem Ziel ist nicht ermittelbar."
+    warn "Trage die Zeile mit dem richtigen Pfad von Hand ein: $CRON_LINE"
   else
-    if run_target "(crontab -l 2>/dev/null || true; echo '$CRON_LINE') | crontab -" 2>/dev/null; then
+    if run_target "(crontab -l 2>/dev/null || true; printf '%s\\n' $(q "$CRON_LINE")) | crontab -" 2>/dev/null; then
       ok "Cron-Eintrag in User-Crontab eingetragen (täglich 03:00)"
     else
       warn "Konnte User-Crontab nicht schreiben."
@@ -1856,21 +2606,22 @@ else
   fi
 fi
 
-# ─── Schritt 6b: KNOWLEDGE.md-Maintainer kopieren ────────────────────────────
+# Bis 7.29.3 stand der Node-Pfad fest in der Zeile, und das Log lag in einem Ordner,
+# den niemand anlegt. Fehlt eines von beiden, startet der Job nicht.
+if [[ -z "$WRITER_ROOT" || -z "$GC_CRON_ENTRIES" ]]; then
+  : # nichts zu melden
+elif grep -F -- "$TARGET_GC_SCRIPT" <<< "$GC_CRON_ENTRIES" | grep -q '^[^#]*>> /tmp/openclaw/memory-gc\.log'; then
+  warn "Der Cron-Eintrag 'memory-gc' stammt von einem früheren Installer. Er läuft nur, wenn es /usr/bin/node und den Ordner /tmp/openclaw gibt."
+  warn "Er bleibt unverändert. Ersetze ihn mit crontab -e durch: $CRON_LINE"
+elif [[ "$LEGACY_HOST_CRON" == "1" ]] && ! grep -Fxq -- "$CRON_LINE" <<< "$GC_CRON_ENTRIES"; then
+  warn "Der Eintrag weicht von der Zeile für dieses Ziel ab und bleibt unverändert. Sie lautet: $CRON_LINE"
+fi
 
-step "Schritt 6b: KNOWLEDGE.md-Maintainer installieren"
-
-if [[ -f "$MAINTAIN_SRC" ]]; then
-  if [[ "$DRY_RUN" == "0" ]]; then
-    run_target "mkdir -p '$TARGET_DIR/scripts'"
-    copy_to_target "$MAINTAIN_SRC" "$TARGET_DIR/scripts/"
-    run_target "chmod +x '$TARGET_MAINTAIN_SCRIPT'"
-    ok "maintain-knowledge-md.mjs installiert: $TARGET_MAINTAIN_SCRIPT"
-  else
-    dryrun "Würde $MAINTAIN_SRC nach $TARGET_MAINTAIN_SCRIPT kopieren"
-  fi
-else
-  warn "maintain-knowledge-md.mjs nicht gefunden in $SOURCE_DIR/scripts — übersprungen"
+# Frühere Fassungen trugen einen Job für maintain-knowledge-md.mjs ein. Das Skript
+# liegt seit 5.0.0 nicht mehr bei, KNOWLEDGE.md pflegt das Plugin (knowledge_update).
+STALE_MAINTAINER="$TARGET_DIR/scripts/maintain-knowledge-md.mjs"
+if run_target "[ ! -f $(q "$STALE_MAINTAINER") ] && crontab -l 2>/dev/null | grep -q 'maintain-knowledge-md'"; then
+  warn "Die User-Crontab ruft das nicht mehr vorhandene maintain-knowledge-md.mjs auf. Entferne die Zeile mit crontab -e."
 fi
 
 # ─── Schritt 7: Dokumentation kopieren ────────────────────────────────────────
@@ -1884,7 +2635,7 @@ for doc in "${DOC_FILES[@]}"; do
       dryrun "Würde kopieren: $doc → $TARGET_DIR/$doc"
     else
       if [[ "$IS_REMOTE" == "1" ]]; then
-        scp "$src_doc" "${SSH_HOST}:${TARGET_DIR}/$doc"
+        ssh "$SSH_HOST" "cat > $(q "$TARGET_DIR/$doc")" < "$src_doc"
       else
         cp "$src_doc" "$TARGET_DIR/$doc"
       fi
@@ -1914,18 +2665,19 @@ SOULEOF
 
 for agent in "${AGENT_LIST[@]}"; do
   ws="${WORKSPACE_MAP[$agent]}"
+  [[ -n "$ws" ]] || continue
   soul_path="$ws/SOUL.md"
-  soul_exists=$(run_target "test -f '$soul_path' && echo yes || echo no" 2>/dev/null)
+  soul_exists=$(run_target "test -f $(q "$soul_path") && echo yes || echo no" 2>/dev/null)
 
   if [[ "$soul_exists" == "yes" ]]; then
-    already=$(run_target "grep -q 'conflict-log' '$soul_path' && echo yes || echo no" 2>/dev/null)
+    already=$(run_target "grep -q 'conflict-log' $(q "$soul_path") && echo yes || echo no" 2>/dev/null)
     if [[ "$already" == "yes" ]]; then
       info "SOUL.md von '$agent': Conflict-Log-Sektion bereits vorhanden — übersprungen"
     else
       if [[ "$DRY_RUN" == "1" ]]; then
         dryrun "Würde SOUL.md von '$agent' um Conflict-Log-Sektion ergänzen"
       else
-        run_target "echo '$SOUL_SECTION' >> '$soul_path'"
+        append_target_file "$soul_path" "$SOUL_SECTION"
         ok "SOUL.md von '$agent': Conflict-Log-Sektion hinzugefügt"
       fi
     fi
@@ -1940,8 +2692,9 @@ step "Schritt 8b: AGENTS.md Memory-Tool-Instruktionen"
 
 for agent in "${AGENT_LIST[@]}"; do
   ws="${WORKSPACE_MAP[$agent]}"
+  [[ -n "$ws" ]] || continue
   agents_path="$ws/AGENTS.md"
-  agents_exists=$(run_target "test -f '$agents_path' && echo yes || echo no" 2>/dev/null)
+  agents_exists=$(run_target "test -f $(q "$agents_path") && echo yes || echo no" 2>/dev/null)
 
   if [[ "$agents_exists" == "yes" ]]; then
     if [[ "$DRY_RUN" == "1" ]]; then
@@ -1950,7 +2703,10 @@ for agent in "${AGENT_LIST[@]}"; do
     fi
     before_agents=$(read_target_file "$agents_path")
     after_agents=$(printf '%s' "$before_agents" | node "$AGENTS_PATCHER_HELPER" --stdin)
-    if [[ "$after_agents" == "$before_agents" ]]; then
+    if [[ -z "$after_agents" && -n "$before_agents" ]]; then
+      error "Der Helfer für AGENTS.md hat kein Ergebnis geliefert. AGENTS.md von '$agent' ist unverändert."
+      exit 1
+    elif [[ "$after_agents" == "$before_agents" ]]; then
       info "AGENTS.md von '$agent': Memory-Tool-Instruktionen bereits aktuell — übersprungen"
     else
       write_target_file "$agents_path" "$after_agents"
@@ -1970,228 +2726,10 @@ done
 step "Schritt 9: Native OpenClaw-Integration"
 info "Keine OpenClaw-Host-Patches erforderlich oder zulässig."
 
-# ─── Schritt 9b: KNOWLEDGE.md Bootstrap ──────────────────────────────────────
-
-step "Schritt 9b: KNOWLEDGE.md Bootstrap"
-
-if [[ "$DRY_RUN" == "1" ]]; then
-  dryrun "Würde prüfen: node '$TARGET_MAINTAIN_SCRIPT' --check"
-  if confirm "  Historischen KNOWLEDGE.md-Backfill starten? (optional; empfohlen erst nach --dry-run Review)" "n"; then
-    dryrun "Würde ausführen: node '$TARGET_MAINTAIN_SCRIPT' --backfill --max 100 --batch-size 10"
-  else
-    info "Historischer Backfill übersprungen. Erst prüfen: node $TARGET_MAINTAIN_SCRIPT --backfill --max 100 --batch-size 10 --dry-run"
-    info "Manuell starten: node $TARGET_MAINTAIN_SCRIPT --backfill --max 100 --batch-size 10"
-  fi
-elif ! run_target "test -f '$TARGET_MAINTAIN_SCRIPT' && echo yes || echo no" 2>/dev/null | grep -q yes; then
-  warn "maintain-knowledge-md.mjs nicht gefunden — Bootstrap übersprungen"
-else
-  PENDING_OUTPUT=$(run_target "node '$TARGET_MAINTAIN_SCRIPT' --check 2>&1" || true)
-  HAS_PENDING=$(printf '%s\n' "$PENDING_OUTPUT" | grep -cE "fresh pending: [1-9][0-9]*|historical pending: [1-9][0-9]*" || true)
-
-  if [[ "$HAS_PENDING" -gt 0 ]]; then
-    printf '%s\n\n' "$PENDING_OUTPUT"
-    warn "Historischer Backfill kann bestehende KNOWLEDGE.md-Inhalte per LLM ergänzen/verdichten."
-    warn "Empfohlen: zuerst prüfen mit node $TARGET_MAINTAIN_SCRIPT --backfill --max 100 --batch-size 10 --dry-run"
-    if confirm "  Historischen KNOWLEDGE.md-Backfill jetzt starten?" "n"; then
-      run_target "node '$TARGET_MAINTAIN_SCRIPT' --backfill --max 100 --batch-size 10"
-      ok "KNOWLEDGE.md Bootstrap abgeschlossen"
-    else
-      info "Historischer Backfill übersprungen."
-      info "Manuell starten: node $TARGET_MAINTAIN_SCRIPT --backfill --max 100 --batch-size 10"
-    fi
-  else
-    ok "KNOWLEDGE.md aktuell — kein Backfill nötig"
-  fi
-fi
-
-# ─── Schritt 9c: KNOWLEDGE.md Fresh-Cron ─────────────────────────────────────
-
-step "Schritt 9c: KNOWLEDGE.md Fresh-Cron"
-
-BACKFILL_CRON="30 4 * * * /usr/bin/node $TARGET_MAINTAIN_SCRIPT --fresh --max 10 >> $TARGET_DIR/logs/knowledge-backfill.log 2>&1"
-CRON_MARKER="maintain-knowledge-md"
-
-if [[ "$LEGACY_HOST_CRON" != "1" ]]; then
-  info "KNOWLEDGE.md Legacy-User-Crontab wird nicht eingerichtet. Nutze OpenClaw-managed Cron/Service-Jobs oder manuelle Doctor/Backfill-Läufe."
-  info "Bei Bedarf explizit erneut mit --legacy-host-cron ausführen."
-elif [[ "$DRY_RUN" == "1" ]]; then
-  dryrun "Würde Cron einrichten: $BACKFILL_CRON"
-else
-  run_target "mkdir -p '$TARGET_DIR/logs'"
-  CRON_EXISTS=$(run_target "crontab -l 2>/dev/null | grep -c '$CRON_MARKER' || true")
-  if [[ "$CRON_EXISTS" -gt 0 ]]; then
-    ok "KNOWLEDGE.md Fresh-Cron bereits eingerichtet"
-  elif run_target "(crontab -l 2>/dev/null || true; echo '$BACKFILL_CRON') | crontab -" 2>/dev/null; then
-    ok "KNOWLEDGE.md Fresh-Cron eingerichtet (täglich 04:30, --fresh --max 10)"
-  else
-    warn "Cron konnte nicht gesetzt werden. Manuell einrichten: $BACKFILL_CRON"
-  fi
-fi
-
-# ─── Schritt 9d/9e Helfer: OpenClaw-managed Cron-Jobs in der State-DB ───────
-# Zwei Schreibpfade, abhängig von der OpenClaw-Version des Ziels:
-#   legacy (<= 2026.7.1): historisches Spalten-Subset, minimales job_json
-#   v2     (>= 2026.7.2, auch Betas): STRICT-Schema — kanonisches job_json
-#          plus schedule_identity, wie sie der neue Loader/Codec selbst schreibt
-# Maßgeblich ist das tatsächliche Schema der Ziel-DB (eine frisch aktualisierte
-# CLI kann auf eine noch nicht migrierte DB treffen — die Migration läuft erst
-# beim nächsten Gateway-Boot); die CLI-Version dient als Kreuzcheck.
-
-detect_cron_schema() {
-  # schedule_identity gab es via ensureColumn schon in 2026.7.1 — das
-  # verlässliche v2-Merkmal ist das STRICT-Typing der migrierten Tabelle
-  # (plus neue Spalten wie declaration_key).
-  local is_strict
-  is_strict=$(run_target "sqlite3 '$SQLITE_DB' \"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='cron_jobs' AND sql LIKE '%STRICT%';\" 2>/dev/null" || echo 0)
-  if [[ "${is_strict:-0}" -gt 0 ]]; then echo "v2"; else echo "legacy"; fi
-}
-
-ensure_openclaw_cron_job() {
-  local job_id="$1" job_name="$2" cron_expr="$3" message="$4" timeout_s="$5" sort_order="$6" ok_note="$7"
-  local store_key="$TARGET_DIR/cron/jobs.json"
-
-  if [[ "$DRY_RUN" == "1" ]]; then
-    dryrun "Würde OpenClaw-Cron-Job '$job_name' ($cron_expr, Europe/Berlin) in $SQLITE_DB eintragen"
-    return 0
-  fi
-  if ! run_target "test -f '$SQLITE_DB'" 2>/dev/null; then
-    warn "openclaw.sqlite nicht gefunden — nach erstem Gateway-Start erneut ausführen"
-    return 0
-  fi
-
-  local existing
-  existing=$(run_target "sqlite3 '$SQLITE_DB' \"SELECT COUNT(*) FROM cron_jobs WHERE job_id='$job_id';\" 2>/dev/null || echo 0")
-  if [[ "${existing:-0}" -gt 0 ]]; then
-    ok "Cron-Job '$job_name' bereits vorhanden"
-    return 0
-  fi
-
-  local schema
-  schema=$(detect_cron_schema)
-  if [[ "$schema" == "legacy" && -n "$OPENCLAW_VERSION" ]] && version_ge "$OPENCLAW_VERSION" "$STATE_SCHEMA_V2_MIN_VERSION"; then
-    warn "OpenClaw $OPENCLAW_VERSION erkannt, aber die State-DB hat noch das Legacy-Schema (Migration ausstehend)."
-    warn "Gateway einmal starten (Auto-Migration beim Boot), dann Installer erneut ausführen — '$job_name' wird übersprungen."
-    return 0
-  fi
-
-  local now_ms now_s next_run
-  now_ms=$(python3 -c "import time; print(int(time.time()*1000))" 2>/dev/null || node -e "console.log(Date.now())")
-  now_s=$(date +%s)
-  next_run=$(python3 -c "
-from datetime import datetime, timezone, timedelta
-now = datetime.now(timezone.utc)
-target = now.replace(hour=0, minute=0, second=0, microsecond=0)
-if target <= now: target += timedelta(days=1)
-print(int(target.timestamp() * 1000))
-" 2>/dev/null || echo "$now_ms")
-
-  local insert_sql
-  insert_sql=$(STORE_KEY="$store_key" JOB_ID="$job_id" JOB_NAME="$job_name" CRON_EXPR="$cron_expr" \
-    MESSAGE="$message" TIMEOUT_S="$timeout_s" SORT_ORDER="$sort_order" \
-    NOW_MS="$now_ms" NOW_S="$now_s" NEXT_RUN="$next_run" SCHEMA="$schema" python3 - <<'PY'
-import json, os
-
-env = os.environ
-schema = env["SCHEMA"]
-schedule = {"kind": "cron", "expr": env["CRON_EXPR"], "tz": "Europe/Berlin"}
-
-def sq(value):
-    return "'" + str(value).replace("'", "''") + "'"
-
-columns = [
-    ("store_key", sq(env["STORE_KEY"])),
-    ("job_id", sq(env["JOB_ID"])),
-    ("name", sq(env["JOB_NAME"])),
-    ("enabled", "1"),
-    ("created_at_ms", env["NOW_MS"]),
-    ("schedule_kind", "'cron'"),
-    ("schedule_expr", sq(env["CRON_EXPR"])),
-    ("schedule_tz", "'Europe/Berlin'"),
-    ("agent_id", "'main'"),
-    ("session_target", "'isolated'"),
-    ("wake_mode", "'now'"),
-    ("payload_kind", "'agentTurn'"),
-    ("payload_message", sq(env["MESSAGE"])),
-    ("payload_model", "NULL"),
-    ("payload_thinking", "NULL"),
-    ("payload_timeout_seconds", env["TIMEOUT_S"]),
-    ("delivery_mode", "'none'"),
-    ("failure_alert_disabled", "0"),
-    ("next_run_at_ms", env["NEXT_RUN"]),
-    ("consecutive_errors", "0"),
-    ("consecutive_skipped", "0"),
-    ("state_json", "'{}'"),
-    ("updated_at", env["NOW_S"]),
-    ("sort_order", env["SORT_ORDER"]),
-]
-
-if schema == "v2":
-    # Kanonisches job_json in der Form, die der 2026.7.2-Codec beim Persistieren
-    # selbst erzeugt; schedule_identity im JSON.stringify-Format (kompakt,
-    # Key-Reihenfolge version/enabled/schedule), damit gespeicherter Timer-State
-    # als gültig erkannt wird statt als Schedule-Änderung.
-    job_json = {
-        "id": env["JOB_ID"],
-        "name": env["JOB_NAME"],
-        "enabled": True,
-        "createdAtMs": int(env["NOW_MS"]),
-        "agentId": "main",
-        "schedule": schedule,
-        "sessionTarget": "isolated",
-        "wakeMode": "now",
-        "payload": {"kind": "agentTurn", "message": env["MESSAGE"], "timeoutSeconds": int(env["TIMEOUT_S"])},
-        "delivery": {"mode": "none"},
-        "state": {},
-    }
-    identity = {"version": 1, "enabled": True, "schedule": schedule}
-    columns.append(("job_json", sq(json.dumps(job_json, separators=(",", ":")))))
-    columns.append(("schedule_identity", sq(json.dumps(identity, separators=(",", ":")))))
-else:
-    job_json = {"name": env["JOB_NAME"], "agentId": "main"}
-    columns.append(("job_json", sq(json.dumps(job_json, separators=(",", ":")))))
-
-names = ", ".join(name for name, _ in columns)
-values = ", ".join(value for _, value in columns)
-print(f"INSERT OR IGNORE INTO cron_jobs ({names}) VALUES ({values});")
-PY
-)
-  if [[ -z "$insert_sql" ]]; then
-    warn "Cron-Job '$job_name': SQL konnte nicht erzeugt werden (python3 fehlt?) — übersprungen"
-    return 0
-  fi
-
-  # Base64 statt Inline-Quoting: das JSON in job_json übersteht so lokale
-  # bash -c UND remote ssh-Ausführung unverändert.
-  local insert_b64
-  insert_b64=$(printf '%s' "$insert_sql" | base64 | tr -d '\n')
-  if run_target "printf '%s' '$insert_b64' | base64 -d | sqlite3 '$SQLITE_DB'" 2>/dev/null; then
-    ok "Cron-Job '$job_name' eingerichtet ($ok_note; Schema: $schema)"
-  else
-    warn "Cron-Job '$job_name' konnte nicht angelegt werden — Gateway neu starten und Installer wiederholen"
-  fi
-}
-
-# ─── Schritt 9d: Semantic-Discovery Cron-Job (OpenClaw-managed, kein Modell) ─
-
-step "Schritt 9d: Semantic-Discovery Cron-Job"
-
-SQLITE_DB="$TARGET_DIR/state/openclaw.sqlite"
-ensure_openclaw_cron_job \
-  "a1b2c3d4-e5f6-7890-abcd-ef1234567890" "plur1bus-semantic-discover-daily" \
-  "0 2 * * *" "/plur1bus internal discover-semantic-links" 300 100 \
-  "täglich 02:00 CET, kein Modell-Override"
-
-# ─── Schritt 9e: REM-Dream Cron-Job (OpenClaw-managed) ──────────────────────
-# rem-dream schreibt Trend-Reports nach memory/dream-diary/rem/. Ohne diesen
-# Job wird der Handler nie aufgerufen — er existiert nur als /plur1bus
-# internal Subcommand, ohne Scheduler bleibt dream-diary/rem/ für immer leer.
-
-step "Schritt 9e: REM-Dream Cron-Job"
-
-ensure_openclaw_cron_job \
-  "b2c3d4e5-f6a7-4901-bcde-f23456789012" "plur1bus-rem-dream-daily" \
-  "15 1 * * *" "/plur1bus internal rem-dream" 600 101 \
-  "täglich 01:15 CET, kein Modell-Override"
+# Semantic-Discovery und REM-Dream legt setup-feature-crons.mjs mit den übrigen
+# Feature-Crons an, je Agent und als Befehl. Es stellt auch die Jobs um, die
+# dieser Installer bis 7.29.3 selbst in die State-DB schrieb.
+info "Feature-Crons nach dem Gateway-Start anlegen: node $(q "$FEATURE_CRON_SCRIPT")  (oder: /plur1bus setup crons)"
 
 # ─── Schritt 10: OpenClaw Plugin-Registry aktualisieren ──────────────────────
 
@@ -2205,10 +2743,19 @@ fi
 
 # ─── Schritt 11: Abschluss ────────────────────────────────────────────────────
 
+PLUGIN_BLOCKER=""
+[[ "$DRY_RUN" == "1" ]] || PLUGIN_BLOCKER=$(plugin_blocker)
+
 echo
-echo -e "${BOLD}╔══════════════════════════════════════════════════════════╗${RESET}"
-echo -e "${BOLD}║   Installation abgeschlossen                              ║${RESET}"
-echo -e "${BOLD}╚══════════════════════════════════════════════════════════╝${RESET}"
+if [[ -z "$PLUGIN_BLOCKER" ]]; then
+  echo -e "${BOLD}╔══════════════════════════════════════════════════════════╗${RESET}"
+  echo -e "${BOLD}║   Installation abgeschlossen                              ║${RESET}"
+  echo -e "${BOLD}╚══════════════════════════════════════════════════════════╝${RESET}"
+else
+  echo -e "${BOLD}${YELLOW}Dateien installiert, aber PLUR1BUS ist nicht aktiv.${RESET}"
+  warn "$PLUGIN_BLOCKER"
+fi
+[[ "$DRY_RUN" == "1" ]] || warn_installer_allowlist
 echo
 
 if [[ "$DRY_RUN" == "1" ]]; then
@@ -2227,12 +2774,12 @@ if [[ "$NON_INTERACTIVE" == "1" ]]; then
   NOTICE_TEXT=$'+++ PLUR1BUS — Make your agent yours! +++\n\nPlease complete the installation by running:\n\n/plur1bus start'
   NOTICE_TEXT+=$'\n\nReminder-Erkennung: '"$REMINDER_SUMMARY"
   NOTICE_JSON=$(NOTICE_TEXT="$NOTICE_TEXT" node -e 'console.log(JSON.stringify({ kind: "plur1bus_start_notice", text: process.env.NOTICE_TEXT, createdAt: new Date().toISOString(), ttlMs: 604800000 }, null, 2))')
-  run_target "mkdir -p '$TARGET_DIR/state'"
+  run_target "mkdir -p $(q "$TARGET_DIR/state")"
   write_target_file "$NOTICE_PATH" "$NOTICE_JSON"
   ok "PLUR1BUS Start Notice bereitgestellt: $NOTICE_PATH"
 fi
 
-PACKAGE_VERSION=$(node -e "try { console.log(JSON.parse(require('fs').readFileSync('$SOURCE_DIR/package.json', 'utf8')).version || '') } catch { console.log('') }")
+PACKAGE_VERSION=$(node -e "try { console.log(JSON.parse(require('fs').readFileSync(process.argv[1], 'utf8')).version || '') } catch { console.log('') }" "$SOURCE_DIR/package.json")
 INSTALL_MODE="install"
 [[ "$FEATURE_UPDATE_IS_UPDATE" == "true" ]] && INSTALL_MODE="update"
 INSTALL_EVENT_INPUT=$(jq -n \
@@ -2253,8 +2800,8 @@ INSTALL_EVENT_INPUT=$(jq -n \
     beforeConfig: $before[0],
     afterConfig: $after[0]
   }')
-INSTALL_EVENT=$(node "$INSTALLER_CONFIG_HELPER" install-event --stdin <<< "$INSTALL_EVENT_INPUT" | jq -c .)
-run_target "mkdir -p '$TARGET_DIR/state'"
+INSTALL_EVENT=$(installer_config install-event <<< "$INSTALL_EVENT_INPUT" | jq -c .)
+run_target "mkdir -p $(q "$TARGET_DIR/state")"
 append_target_file "$INSTALL_LOG_PATH" "$INSTALL_EVENT"
 ok "PLUR1BUS Install-Log aktualisiert: $INSTALL_LOG_PATH"
 info "Reminder-Erkennung: $REMINDER_SUMMARY"
@@ -2279,15 +2826,16 @@ else
   echo "     journalctl --user -u openclaw-gateway -n 30 | grep memory-lancedb"
 fi
 echo
-echo "  3. GC-Script testen:"
-echo "     node $TARGET_GC_SCRIPT"
+if [[ -n "$WRITER_ROOT" ]]; then
+  echo "  3. GC-Script testen:"
+  echo "     node $TARGET_GC_SCRIPT"
+else
+  echo "  3. Speicherort in openclaw.json prüfen und den Installer erneut ausführen."
+fi
 echo
-echo "  3b. KNOWLEDGE.md-Status prüfen:"
-echo "     node $TARGET_MAINTAIN_SCRIPT --check"
-  echo
-  echo "  4. Erster Memory-Store und Recall testen (via Agent-Chat):"
-  echo "     Nutze das echte Tool memory_store mit: {\"text\":\"Testfakt\",\"category\":\"fact\",\"importance\":0.5}"
-  echo "     Nutze das echte Tool memory_recall mit: {\"query\":\"Testfakt\"}"
+echo "  4. Erster Memory-Store und Recall testen (via Agent-Chat):"
+echo "     Nutze das echte Tool memory_store mit: {\"text\":\"Testfakt\",\"category\":\"fact\",\"importance\":0.5}"
+echo "     Nutze das echte Tool memory_recall mit: {\"query\":\"Testfakt\"}"
 echo
 if [[ "$FINAL_MERGING_ENABLED" != "true" ]]; then
   echo -e "${YELLOW}  Hinweis: LLM-Merging wurde nicht aktiviert. Für bessere Memory-Qualität${RESET}"
@@ -2297,12 +2845,12 @@ if [[ "$FINAL_MERGING_ENABLED" != "true" ]]; then
 fi
 if [[ "$USE_ACTIVE_MEMORY" == "n" ]]; then
   echo -e "${YELLOW}  Hinweis: ActiveMemory wurde nicht aktiviert (erfordert OpenClaw ≥ 4.10).${RESET}"
-  echo -e "${YELLOW}  Manuell aktivieren: plugins.allow += \"active-memory\", plugins.entries[\"active-memory\"] = {...}${RESET}"
+  echo -e "${YELLOW}  Manuell aktivieren: plugins.entries[\"active-memory\"] = {...}, bei gesetzter plugins.allow auch dort eintragen.${RESET}"
   echo -e "${YELLOW}  Doku: how-to-memory-perfect.md §ActiveMemory${RESET}"
   echo
 fi
 
-echo -e "  Daten erhalten: ${TARGET_DIR}/memory/lancedb-namespaced"
+echo -e "  Daten erhalten: ${STORE_ROOT:-Speicherort nicht auflösbar, nicht verändert}"
 echo -e "  Doku: ${TARGET_DIR}/how-to-memory.md"
 echo -e "        ${TARGET_DIR}/HOW-TO-OBSIDIAN.md"
 echo -e "        ${TARGET_DIR}/how-to-memory-perfect.md"
@@ -2310,3 +2858,7 @@ echo
 echo -e "  Rollback (falls nötig):"
 echo -e "    $0 --rollback $TARGET"
 echo
+if [[ -n "$PLUGIN_BLOCKER" ]]; then
+  error "PLUR1BUS ist installiert, aber nicht aktiv. $PLUGIN_BLOCKER"
+  exit "$EXIT_PLUGIN_BLOCKED"
+fi

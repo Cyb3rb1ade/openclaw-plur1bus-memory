@@ -59,7 +59,15 @@ describe("MemoryDB extraFields (V2-9)", () => {
       assert.ok(!plain.schemaFieldNames.has(field.name), `${field.name} must not exist in a text store`);
       assert.ok(extended.schemaFieldNames.has(field.name), `${field.name} must exist with the option`);
     }
-    assert.deepEqual(names(extended).filter((name) => !MEDIA_EXTRA_FIELDS.some((field) => field.name === name)), names(plain));
+    const textOnly = ["retrievalOperationId", "sourceTextHash"];
+    for (const name of textOnly) {
+      assert.equal(plain.schemaFieldNames.has(name), true);
+      assert.equal(extended.schemaFieldNames.has(name), false);
+    }
+    assert.deepEqual(
+      names(extended).filter((name) => !MEDIA_EXTRA_FIELDS.some((field) => field.name === name)),
+      names(plain).filter((name) => !textOnly.includes(name)),
+    );
   });
 
   it("an existing table gets the columns through addColumns, old rows read the defaults, and rows round-trip every type", async () => {
@@ -200,6 +208,32 @@ describe("media store", () => {
     assert.equal(count, 1, "no duplicate");
     await store.deleteRow(AGENT, first.id);
     assert.equal(await store.getRow(AGENT, first.id), null);
+    await store.deleteRow(AGENT, first.id);
+    await assert.rejects(store.withWriteDb(AGENT, db => db.delete(first.id)), /Missing or ambiguous deletion target/);
+  });
+
+  it("U2-17 waits for a late media insert and repairs only proven sibling rows", async t => {
+    const { TimeoutError } = await import("../lib/with-timeout.js");
+    const { store } = make();
+    const { id } = await store.putRow(AGENT, mediaInput());
+    const original = MemoryDB.prototype.store;
+    const mock = t.mock.method(MemoryDB.prototype, "store", async function (entry) {
+      throw new TimeoutError("MemoryDB.store", 1, original.call(this, entry));
+    });
+    await store.putRow(AGENT, mediaInput({ blobBytes: 120 }));
+    mock.mock.restore();
+    await store.withWriteDb(AGENT, async db => {
+      assert.equal(Number(await db.table.countRows()), 1);
+      await db.store(buildMediaEntry({ ...mediaInput(), agentId: AGENT }));
+    });
+    await store.putRow(AGENT, mediaInput({ blobBytes: 130 }));
+    assert.equal((await store.getRow(AGENT, id)).blobBytes, 130);
+    await store.withWriteDb(AGENT, async db => {
+      assert.equal(Number(await db.table.countRows()), 1);
+      await db.store(buildMediaEntry({ ...mediaInput({ sessionKey: "agent:bernd:telegram:direct:23" }), agentId: AGENT }));
+    });
+    await assert.rejects(store.putRow(AGENT, mediaInput()), /Ambiguous media ownership/);
+    await store.withWriteDb(AGENT, async db => assert.equal(Number(await db.table.countRows()), 2));
   });
 
   it("the text base directory sees nothing of the media store (name starts with _)", async () => {
@@ -216,6 +250,25 @@ describe("media store", () => {
     await assert.rejects(wrongDim.store.putRow(AGENT, mediaInput()), (error) => error.code === "media_identity_dimension");
     const throwing = make({ resolveIdentity: () => { throw new Error("secret detail"); } });
     await assert.rejects(throwing.store.putRow(AGENT, mediaInput()), (error) => error.code === "media_identity_unavailable" && !/secret/.test(error.message));
+  });
+
+  it("an open reader sees rows of other handles at once, without reopenReaders", async () => {
+    const root = makeTempDir("media-reader-fresh-");
+    const one = createMediaStore({ baseDbPath: root, resolveIdentity: identity });
+    const other = createMediaStore({ baseDbPath: root, resolveIdentity: identity });
+    try {
+      assert.equal(await one.withReadDb(AGENT, (db) => db.table.countRows(), 0), 0);
+      const first = await other.putRow(AGENT, mediaInput());
+      assert.ok(await one.getRow(AGENT, first.id), "the store did not exist at the first read");
+      const second = await other.putRow(AGENT, mediaInput({ index: 1 }));
+      assert.ok(await one.getRow(AGENT, second.id), "the reader was open before the write");
+      assert.equal(await one.withReadDb(AGENT, (db) => db.table.countRows(), 0), 2);
+      await other.deleteRow(AGENT, first.id);
+      assert.equal(await one.getRow(AGENT, first.id), null);
+    } finally {
+      await one.shutdown();
+      await other.shutdown();
+    }
   });
 
   it("another identity is refused by the stored identity record", async () => {

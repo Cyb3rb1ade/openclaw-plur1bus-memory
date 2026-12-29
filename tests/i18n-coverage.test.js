@@ -97,6 +97,46 @@ describe("i18n coverage guard", () => {
     }
   });
 
+  it("every key the review helpers and error helpers name exists", () => {
+    const missing = [];
+    for (const path of walk("lib").concat(walk("engine"), walk("adapter"))) {
+      const source = readFileSync(path, "utf8");
+      // A name ending in "." or "_" is completed by a value.
+      const check = (key) => { if (!/[._]$/.test(key) && !dictionary[key]?.en?.default) missing.push(`${key} (${path})`); };
+      for (const [, key] of source.matchAll(/\brt\(\s*"([^"]+)"/g)) check(key);
+      for (const [, key] of source.matchAll(/\brtCount\(\s*"([^"]+)"/g)) for (const form of ["one", "other"]) check(`${key}_${form}`);
+      for (const [, key] of source.matchAll(/\bsyntaxError\(\s*"([^"]+)"/g)) check(key);
+      for (const [, key] of source.matchAll(/\breplyError\([^"\n]*(?:"[^"]*"[^"\n]*)?,\s*"([a-z0-9_]+\.[^"]+)"/g)) check(key);
+    }
+    assert.deepEqual(missing, []);
+  });
+
+  it("every entry has both languages and the same placeholders in all its texts", () => {
+    const placeholders = (text) => [...new Set(text.match(/\{\{\s*\w+\s*\}\}/g) ?? [])].map((name) => name.replace(/\s/g, "")).sort().join();
+    const wrong = [];
+    for (const [key, entry] of Object.entries(dictionary)) {
+      // OpenClaw's own setup texts, copied in English only and shown by no PLUR1BUS code.
+      if (/^(wizard|common)\./.test(key)) continue;
+      if (!entry.de?.default || !entry.en?.default) wrong.push(`${key}: language missing`);
+      const texts = Object.values(entry).flatMap((tones) => Object.values(tones));
+      if (new Set(texts.map(placeholders)).size > 1) wrong.push(`${key}: placeholders differ`);
+    }
+    assert.deepEqual(wrong, []);
+  });
+
+  it("every entry built from a value exists for each value", () => {
+    const families = {
+      "emotion.": ["joy", "trust", "anticipation", "sadness", "disgust", "anger", "fear", "surprise", "neutral"],
+      "status.mood_": ["niedrig", "mittel", "hoch"],
+      "plur1bus.workspace_revision_conflict_": ["on", "off"],
+      "plur1bus.setup_reason_": ["delivery_target_not_confirmed", "vault_path_not_confirmed"],
+      "plur1bus.security.": ["no_auth_configured", "user_not_allowed", "no_user_identity", "chat_not_allowed", "neither_user_nor_chat_allowed"],
+      "review.risk_": ["low", "medium", "high", "critical"],
+    };
+    const missing = Object.entries(families).flatMap(([prefix, values]) => values.map((value) => prefix + value)).filter((key) => !Object.hasOwn(dictionary, key));
+    assert.deepEqual(missing, []);
+  });
+
   it("every Control UI SPA t() key exists in dist/control-ui/jev-key/i18n.js (EN & DE)", () => {
     const spaDir = "dist/control-ui/jev-key";
     const files = readdirSync(spaDir)

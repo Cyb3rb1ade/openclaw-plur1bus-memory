@@ -11,7 +11,11 @@
 import { describe, it } from "node:test";
 import assert from "node:assert";
 import { MemoryDB } from "../index.js";
-import { selectCandidatesForGc } from "../lib/garbage-collector.js";
+import { archiveMemories, selectCandidatesForGc } from "../lib/garbage-collector.js";
+import { hasExplicitImportanceSignal } from "../lib/critical-review.js";
+import { readdirSync, readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { makeTempDir } from "./helpers/temp-dir.js";
 
 describe("GC neverForget/core protection", () => {
   it("normalizeActiveScanRow carries neverForget and memoryClass through the projection", () => {
@@ -66,5 +70,65 @@ describe("GC neverForget/core protection", () => {
     assert.match(deleteSql, /memoryClass/);
     assert.match(deleteSql, /core/);
     assert.doesNotMatch(deleteSql, /neverForget\s*=\s*false/);
+  });
+
+  it("N18-2-5: protects BigInt neverForget=1n and archives rows with BigInt Int64 columns", async (t) => {
+    assert.equal(hasExplicitImportanceSignal({ neverForget: 1n }), true);
+    const ids = selectCandidatesForGc([
+      { id: "keep-nf1n", memoryStrength: 0.01, createdAt: 1n, neverForget: 1n, status: "active" },
+      { id: "evict-bi", memoryStrength: 0.02, createdAt: 2n, neverForget: 0n, expiresAt: 0n, status: "active" },
+    ], { minMemoryStrength: 0.5 });
+    assert.deepEqual(ids, ["evict-bi"]);
+
+    const archiveDir = makeTempDir("n18-2-5-gc-");
+    t.after(() => rmSync(archiveDir, { recursive: true, force: true }));
+    const updated = [];
+    const rows = new Map([
+      ["keep-nf1n", { id: "keep-nf1n", text: "protected", status: "active", neverForget: 1n, createdAt: 1n }],
+      ["evict-bi", { id: "evict-bi", text: "archivable", status: "active", neverForget: 0n, expiresAt: 0n, createdAt: 2n }],
+    ]);
+    const db = {
+      async getById(id) { return rows.get(id) || null; },
+      async update(id, patch) { updated.push([id, patch]); },
+    };
+    const res = await archiveMemories(db, ["keep-nf1n", "evict-bi"], archiveDir);
+    assert.deepEqual(res, { archived: 1, skipped: 1 });
+    assert.deepEqual(updated, [["evict-bi", { status: "archived" }]]);
+    const files = readdirSync(archiveDir);
+    assert.equal(files.length, 1);
+    const parsed = JSON.parse(readFileSync(join(archiveDir, files[0]), "utf8"));
+    assert.equal(parsed.id, "evict-bi");
+    assert.equal(parsed.createdAt, "2");
+  });
+
+  it("N20-2-2: scan projection preserves memoryStrength and selectCandidatesForGc orders BigInt createdAt oldest-first", () => {
+    const db = new MemoryDB("/tmp/gc-n20-2-2-test", 3);
+    db.schemaFieldNames = new Set(["id", "text", "memoryStrength", "createdAt", "neverForget", "memoryClass"]);
+    let selectedCols = null;
+    db.table = {
+      query() {
+        return {
+          where() { return this; },
+          select(cols) { selectedCols = cols; return this; },
+        };
+      },
+    };
+    db._buildScanQuery("status = 'active'");
+    assert.ok(Array.isArray(selectedCols) && selectedCols.includes("memoryStrength"), "scan query must select memoryStrength");
+
+    const weak = db.normalizeActiveScanRow({ id: "weak", text: "w", status: "active", memoryStrength: 0.2, createdAt: 300n });
+    const strongOld = db.normalizeActiveScanRow({ id: "strong-old", text: "so", status: "active", memoryStrength: 0.9, createdAt: 100n });
+    const strongMid = db.normalizeActiveScanRow({ id: "strong-mid", text: "sm", status: "active", memoryStrength: 0.9, createdAt: 200n });
+    const strongNew = db.normalizeActiveScanRow({ id: "strong-new", text: "sn", status: "active", memoryStrength: 0.9, createdAt: 400n });
+    assert.strictEqual(weak.memoryStrength, 0.2);
+
+    assert.deepEqual(
+      selectCandidatesForGc([strongNew, strongOld, weak, strongMid], { minMemoryStrength: 0.5 }),
+      ["weak"],
+    );
+    assert.deepEqual(
+      selectCandidatesForGc([strongNew, strongOld, strongMid], { maxMemoryCount: 1 }),
+      ["strong-old", "strong-mid"],
+    );
   });
 });

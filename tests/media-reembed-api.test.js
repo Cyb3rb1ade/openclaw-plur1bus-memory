@@ -211,6 +211,6 @@ describe("media reembed status without a runtime", () => {
     assert.match(out.join(""), /gateway_timeout/);
     assert.deepEqual(exits, [1]);
     await commands[0]("reembed", "pause", { id: "media-1" });
-    assert.equal(seen[1], "30000", "writing actions keep the long timeout");
+    assert.equal(seen[1], "600000", "N55-B-10: a switch holds the gate up to 120 s, the command waits for its answer");
   });
 });

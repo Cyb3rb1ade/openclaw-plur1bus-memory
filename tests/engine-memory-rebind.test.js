@@ -34,6 +34,7 @@ function freshBaseDbPath(prefix) {
 
 const config = (baseDbPath) => ({
   baseDbPath,
+  reranker: { enabled: false },
   embedding: { provider: "local-transformers", local: { dimensions: 384 } },
   autoCapture: false, autoRecall: true,
   neo: { enabled: false }, gc: { enabled: false }, obsidianBridge: { enabled: false },

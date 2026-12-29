@@ -72,6 +72,7 @@ describe("media reembed runtime (connection of B1-9)", () => {
         const verdict = answer(input);
         return verdict.ok ? { ok: true, vector: vec(100 + calls.length) } : verdict;
       },
+      async probeMedia({ modality }) { return answer({ modality, bytes: Buffer.from("probe sample") }); },
       async embedText() { return { ok: true, vector: vec(999) }; },
       async shutdown() {},
     };
@@ -79,11 +80,11 @@ describe("media reembed runtime (connection of B1-9)", () => {
     const realEnter = gate.enter.bind(gate);
     const realExit = gate.exit.bind(gate);
     const watched = { enter: async (input) => { events.push("gate-enter"); return realEnter(input); }, exit: async (input) => { events.push("gate-exit"); return realExit(input); } };
-    const create = () => {
+    const create = (extra = {}) => {
       const runtime = createMediaReembedRuntime({
         baseDbPath: base, getSpace: async () => space, maintenanceGate: watched,
         pauseWorker: pause ? async (agentId, fn) => { events.push(`pause:${agentId}`); try { return await fn(); } finally { events.push(`resume:${agentId}`); } } : null,
-        currentProfile: () => OLD, profiles: () => [OLD, NEW], createProvider: () => provider, driverLimits: LIMITS,
+        currentProfile: () => OLD, profiles: () => [OLD, NEW], createProvider: () => provider, driverLimits: LIMITS, ...extra,
       });
       runtimes.push(runtime);
       return runtime;
@@ -146,27 +147,37 @@ describe("media reembed runtime (connection of B1-9)", () => {
     }
   });
 
-  it("a 500 is tried three times (as the worker counts it) before the medium stays behind; 502/503/504 are an outage, never a row", async () => {
-    const env = await build({ answer: (input) => (Buffer.from(input.bytes).includes("jpeg-2") ? { ok: false, code: "http-500" } : { ok: true }) });
-    const { status } = await runToEnd(env);
-    assert.equal(status.migration.state, "ready_to_switch");
-    assert.equal(env.calls.filter((call) => Buffer.from(call.bytes).includes("jpeg-2")).length, 3);
-    assert.equal(status.migration.embedFailed.count, 1);
+  it("N57-C-2: a medium the endpoint never answers stays behind after three tries and the migration goes on", async () => {
+    for (const code of ["http-500", "http-504", "timeout", "transport"]) {
+      const env = await build({ answer: (input) => (Buffer.from(input.bytes).includes("jpeg-2") ? { ok: false, code } : { ok: true }) });
+      const { status } = await runToEnd(env);
+      assert.equal(status.migration.state, "ready_to_switch", `${code}: ${JSON.stringify(status.migration.error)}`);
+      assert.equal(env.calls.filter((call) => Buffer.from(call.bytes).includes("jpeg-2")).length, 3, code);
+      assert.deepEqual(status.migration.embedFailed.ids, [`${AGENT}:${env.written.bad.id}`]);
+    }
+  });
 
-    const down = await build({ answer: () => ({ ok: false, code: "http-503" }) });
-    const outcome = await runToEnd(down);
-    assert.equal(outcome.status.migration.state, "failed", "the run stops cleanly instead of dropping rows");
-    assert.equal(outcome.status.migration.error.code, "provider_error");
-    assert.equal(outcome.status.migration.embedFailed.count, 0, "an outage excludes no row");
+  it("N57-C-2: an endpoint that is down excludes no row, whatever code it answers with", async () => {
+    let down;
+    // N63-C-2: an outage stops the run so that it can continue; an address without the service ends it.
+    for (const code of ["http-500", "http-404", "dns", "http-402", "http-503"]) {
+      down = await build({ answer: () => ({ ok: false, code }) });
+      const outcome = await runToEnd(down);
+      const { state, error } = outcome.status.migration;
+      assert.deepEqual([state, error.code], {
+        "http-404": ["failed", "provider_error"], "http-402": ["running", "provider_quota_exhausted"],
+      }[code] ?? ["running", "provider_unavailable"], "the run stops cleanly instead of dropping rows");
+      assert.equal(outcome.status.migration.embedFailed.count, 0, `${code} excludes no row`);
+    }
     assert.deepEqual(down.events.filter((event) => event.startsWith("pause")), [`pause:${AGENT}`]);
-    assert.ok(down.events.includes(`resume:${AGENT}`), "the worker is released after a failed run");
+    assert.ok(down.events.includes(`resume:${AGENT}`), "the worker is released after a stopped run");
   });
 
   it("a rate limit or a request timeout is the endpoint's state: the run stops without excluding a row", async () => {
     for (const code of ["http-429", "http-408", "invalid-response"]) {
       const env = await build({ answer: () => ({ ok: false, code }) });
       const { status } = await runToEnd(env);
-      assert.equal(status.migration.state, "failed", code);
+      assert.equal(status.migration.state, code === "invalid-response" ? "failed" : "running", code);
       assert.equal(status.migration.embedFailed.count, 0, `${code} excludes no row`);
     }
   });
@@ -219,6 +230,59 @@ describe("media reembed runtime (connection of B1-9)", () => {
     assert.equal(env.calls.length, 0);
     await assert.rejects(env.runtime.plan({ profile: "unknown" }), (error) => error.rejection?.code === "profile_unknown");
     await assert.rejects(env.runtime.plan({ profile: "media-old" }), (error) => error.rejection?.code === "same_space");
+  });
+
+  it("N62-C-3: a second call while the first one still opens the session shares it, so pause and status reach the running copy", async () => {
+    let release;
+    const held = new Promise((resolve) => { release = resolve; });
+    const env = await build();
+    const embed = env.provider.embedMedia;
+    env.provider.embedMedia = async (input) => { await held; return embed(input); };
+    const planned = await env.runtime.plan({ profile: "media-new" });
+    // A new process (gateway restart): no session yet, and a status call arrives while the start builds one (`lifecycle` is asked once per session).
+    let sessions = 0;
+    let other = null;
+    let runStarted;
+    const afterStart = new Promise((resolve) => { runStarted = resolve; });
+    const fresh = env.create({
+      lifecycle: async () => {
+        sessions += 1;
+        if (sessions === 1) other = fresh.status({ id: planned.id });
+        else await afterStart;
+        return null;
+      },
+    });
+    const request = { id: planned.id, token: planned.token };
+    assert.equal((await fresh.run(request)).code, "reembed_started");
+    runStarted();
+    await other;
+    assert.equal(sessions, 1, "one session for both calls");
+    assert.equal((await fresh.status({ id: planned.id })).migration.active, true, "status reads the driver that runs the copy");
+    const paused = fresh.pause({ id: planned.id });
+    release();
+    assert.equal((await paused).state, "running");
+    await fresh.whenIdle();
+    assert.equal((await fresh.status({ id: planned.id })).migration.error, null);
+    await fresh.run(request);
+    await fresh.whenIdle();
+    assert.equal((await fresh.status({ id: planned.id })).migration.state, "ready_to_switch");
+  });
+
+  it("N62-C-3: of two starts at the same moment one runs and stays the running job", async () => {
+    let release;
+    const held = new Promise((resolve) => { release = resolve; });
+    const env = await build();
+    const embed = env.provider.embedMedia;
+    env.provider.embedMedia = async (input) => { await held; return embed(input); };
+    const planned = await env.runtime.plan({ profile: "media-new" });
+    const request = { id: planned.id, token: planned.token };
+    const [first, second] = await Promise.allSettled([env.runtime.run(request), env.runtime.run(request)]);
+    assert.equal(first.status, "fulfilled");
+    assert.equal(second.reason?.rejection?.code, "reembed_running");
+    assert.equal(env.runtime.runningId(), planned.id, "the refused start does not clear the running job");
+    release();
+    await env.runtime.whenIdle();
+    assert.equal((await env.runtime.status({ id: planned.id })).migration.state, "ready_to_switch");
   });
 
   it("without a media profile the runtime refuses (nothing to take the source from)", async () => {

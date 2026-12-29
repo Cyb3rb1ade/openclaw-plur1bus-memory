@@ -25,7 +25,7 @@ describe("admin.reembedding 7.27.0 surface (contract 1.18.0)", () => {
     };
     const engine = createEngine(createStubHost({ stateDir: makeTempDir("rv-admin-state-") }), config(makeTempDir("rv-admin-db-")), { internals });
     try {
-      assert.equal(engine.contract, "1.18.0");
+      assert.equal(engine.contract, "1.19.0");
       const r = engine.admin.reembedding;
       const req = { id: "m1" };
       await r.driver.start(req); await r.driver.pause(req); await r.driver.status("m1");

@@ -1,3 +1,4 @@
+import { buildRemPartitions } from "../lib/dreaming/rem-dream.js";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -108,9 +109,10 @@ function makeRuntimeApi(baseDbPath, semanticCompression, recallOverrides = {}) {
 }
 
 function readRuntimeLedger(baseDbPath) {
+  const [partition] = buildRemPartitions({ agentId: AGENT_ID });
   const path = createNeoStore(
     join(baseDbPath, "_neo"),
-    "b12p-runtime-workspace",
+    `acl-owner-v1:agent-private:${AGENT_ID}:${partition.key}`,
   ).paths.retrievalLedger;
   if (!existsSync(path)) return [];
   return readFileSync(path, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));

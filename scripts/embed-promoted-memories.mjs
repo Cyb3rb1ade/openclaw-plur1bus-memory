@@ -3,10 +3,10 @@
 //   [--agent <id>] [--openclaw-home <dir>] [--plugin-dir <dir>]
 //   [--embedding-api-key-env <ENV_NAME>]
 
-import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { hostAgentEntries, hostAgentId } from "../lib/featureModels.js";
 import {
   applyPromotionReindex,
   discoverPromotionTargets,
@@ -14,8 +14,11 @@ import {
   resolvePromotionDbRoot,
 } from "../lib/promoted-memory-reindex.js";
 import { redactError } from "../lib/safe-logging.js";
-import { resolveInside, safeAgentId } from "../lib/sql-safety.js";
+import { safeAgentId } from "../lib/sql-safety.js";
+import { configuredStoreRoot, openclawStateDir, readHostConfigFile } from "../lib/store-location.js";
+import { describeAgents } from "./lib/installer-config.mjs";
 import { openclaw } from "./lib/openclaw-cli.mjs";
+import { isMain } from "./lib/is-main.mjs";
 
 /**
  * Parses the promoted-memory reindex CLI contract.
@@ -38,7 +41,7 @@ export function parseArgs(argv) {
     } else if (arg === "--agent") {
       const value = argv[index + 1];
       if (!value || value.startsWith("--")) throw new Error("--agent requires a value");
-      options.agents.push(safeAgentId(value));
+      options.agents.push(hostAgentId(safeAgentId(value)));
       index += 1;
     } else if (arg === "--openclaw-home" || arg === "--plugin-dir" || arg === "--embedding-api-key-env") {
       const value = argv[index + 1];
@@ -98,9 +101,8 @@ function readAuthoredApiKeyEnv(runtime, openclawHome) {
   if (typeof runtime.loadAuthoredConfig === "function") {
     authored = runtime.loadAuthoredConfig(openclawHome);
   } else {
-    const configPath = resolveInside(openclawHome, "openclaw.json");
     try {
-      authored = JSON.parse(readFileSync(configPath, "utf8"));
+      authored = readHostConfigFile(openclawHome);
     } catch {
       return null;
     }
@@ -151,6 +153,17 @@ async function loadEffectiveConfig(runtime, openclawHome, requireProviderConfig,
   };
 }
 
+/** Without a `workspace` of its own an agent has the folder the host gives it, not the shared one. */
+function withHostWorkspaces(config, stateDir) {
+  const given = new Map(describeAgents({ stateDir, host: config }).map(({ id, workspace }) => [id, workspace]));
+  const filled = hostAgentEntries(config).map((row) => {
+    const workspace = row?.workspace || typeof row?.id !== "string" ? null : given.get(hostAgentId(row.id));
+    return workspace ? { ...row, workspace, assigned: true } : row;
+  });
+  // The host creates such a folder with the first turn. Without it there are no promotions either.
+  return { ...config, agents: { ...config?.agents, entries: filled.filter((row) => !row?.assigned || existsSync(row.workspace)) } };
+}
+
 /**
  * Executes the CLI with injectable output and runtime dependencies.
  *
@@ -168,7 +181,7 @@ export async function runCli(argv, runtime = {}) {
     stderr.write(`embed-promoted-memories usage error: ${redactError(error).message}\n`);
     return 2;
   }
-  const openclawHome = options.openclawHome || runtime.openclawHome || process.env.OPENCLAW_HOME || join(homedir(), ".openclaw");
+  const openclawHome = options.openclawHome || runtime.openclawHome || openclawStateDir();
   const pluginDir = options.pluginDir || runtime.pluginDir || dirname(dirname(fileURLToPath(import.meta.url)));
   try {
     const config = await loadEffectiveConfig(
@@ -177,7 +190,8 @@ export async function runCli(argv, runtime = {}) {
       options.apply,
       options.embeddingApiKeyEnv,
     );
-    const targets = discoverPromotionTargets(config, openclawHome, { agents: options.agents });
+    const hosted = withHostWorkspaces(config, openclawHome);
+    const targets = hosted.agents.entries.length ? discoverPromotionTargets(hosted, openclawHome, { agents: options.agents }) : [];
     if (options.agents.length > 0) {
       const found = new Set(targets.map((target) => target.agentId));
       const missing = options.agents.filter((agentId) => !found.has(agentId));
@@ -190,8 +204,11 @@ export async function runCli(argv, runtime = {}) {
     if (options.apply && typeof runtime.createMemoryDb !== "function") {
       ({ MemoryDB: MemoryDBClass } = await import(pathToFileURL(join(pluginDir, "index.js")).href));
     }
+    // The deletions are recorded next to the configured store, not next to the writer.
+    const registryRoot = configuredStoreRoot(pluginConfig, openclawHome);
     const result = await applyPromotionReindex(plan, {
       apply: options.apply,
+      registryRoot,
       createEmbedder: async () => {
         if (typeof runtime.createEmbedder === "function") return runtime.createEmbedder(pluginConfig);
         const [{ assertScriptEmbeddingSupported, normalizeEmbeddingConfig }, { createEmbeddingProvider }] = await Promise.all([
@@ -210,10 +227,10 @@ export async function runCli(argv, runtime = {}) {
       },
       createMemoryDb: ({ dbPath, vectorDim }) => {
         if (typeof runtime.createMemoryDb === "function") return runtime.createMemoryDb({ dbPath, vectorDim });
-        return new MemoryDBClass(dbPath, vectorDim);
+        return new MemoryDBClass(dbPath, vectorDim, undefined, { registryRoot });
       },
     });
-    stdout.write(`${options.json ? JSON.stringify(result) : `reindex ${result.mode}: planned=${result.counts.planned} inserted=${result.counts.inserted} skipped=${result.counts.skipped} failed=${result.counts.failed}`}\n`);
+    stdout.write(`${options.json ? JSON.stringify(result) : `reindex ${result.mode}: planned=${result.counts.planned} inserted=${result.counts.inserted} skipped=${result.counts.skipped} blocked=${result.counts.blocked} failed=${result.counts.failed}`}\n`);
     return result.ok ? 0 : 1;
   } catch (error) {
     stderr.write(`embed-promoted-memories failed: ${redactError(error).message}\n`);
@@ -221,7 +238,7 @@ export async function runCli(argv, runtime = {}) {
   }
 }
 
-const IS_MAIN = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
+const IS_MAIN = isMain(import.meta.url);
 if (IS_MAIN) {
   runCli(process.argv.slice(2)).then((code) => {
     process.exitCode = code;

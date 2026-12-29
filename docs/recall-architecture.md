@@ -158,7 +158,8 @@ recall, performs a second authoritative write path, or mutates memory records.
 
 The nightly `discover-semantic-links` job builds the index from active,
 agent-private LanceDB rows even with Obsidian disabled. It uses existing
-vectors for up to 500 local neighbour searches per run. Each run checks all
+vectors, compares up to 5,000 memories per run in shared passes over the table
+and stops after about three minutes; the rest is `deferred` to the next run. Each run checks all
 active IDs, drops removed or ineligible rows and resumes work on changed or
 missing vectors. A large initial build may take several runs. No embedding or
 LLM call is required. A host can run the job with

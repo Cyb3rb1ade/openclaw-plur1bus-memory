@@ -84,4 +84,13 @@ describe("speaker-mapping commands", () => {
     const result = runSpeakerClearCommand({ args: "speaker_0" }, "agent-1", allowAuth);
     assert.ok(result.text.includes("entfernt") || result.text.includes("Cleared"));
   });
+
+  it("N59-F-4 clear reports a label without a mapping instead of a removal", () => {
+    runSpeakerNameCommand({ args: "speaker_0 Nina" }, "agent-1", allowAuth);
+    const missing = runSpeakerClearCommand({ args: "speaker_1" }, "agent-1", allowAuth);
+    assert.match(missing.text, /^⚠️ Keine Zuordnung/);
+    assert.match(runSpeakerListCommand("agent-1").text, /Nina/);
+    assert.match(runSpeakerClearCommand({ args: "speaker_0" }, "agent-1", allowAuth).text, /entfernt/);
+    assert.match(runSpeakerClearCommand({ args: "speaker_0" }, "agent-1", allowAuth, { lang: "en" }).text, /^⚠️ No mapping/);
+  });
 });

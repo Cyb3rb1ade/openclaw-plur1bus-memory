@@ -1,12 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { createEngine } from '../engine/create-engine.js';
 import { internalsOf } from '../engine/internals.js';
 import { createWarmRecallPath } from '../engine/recall/warm-recall-path.js';
 import { createStubHost } from '../lib/host-services.js';
-import { countPostTurnWork } from '../lib/post-turn-queue.js';
+import { countPostTurnWork, enqueuePostTurnWork, POST_TURN_QUEUE_DIR } from '../lib/post-turn-queue.js';
 import { shouldDeferPostTurnLlm } from '../engine/capture/post-turn-work.js';
 import { hashEmbedder } from './helpers/hash-embedder.js';
 import { makeTempDir } from './helpers/temp-dir.js';
@@ -94,4 +94,32 @@ test('capture without options retains the configured deferred scheduler snapshot
   const f = rig({ capability: true, defer: true }); const calls = [];
   f.internals.getCaptureTurn = () => async (_event, _ctx, opts) => { calls.push(shouldDeferPostTurnLlm(f.internals.cfg, f.host, opts.deferPostTurnLlm)); opts.report.stored = 1; return { ok: true }; };
   try { assert.deepEqual(await f.engine.capture(turn('agent-a')).done, { stored: 1, skipped: 0 }); assert.deepEqual(calls, [true]); } finally { await f.engine.close(); }
+});
+
+test('N59-B-2 an agent without a channel queues its chats but no subagent runs, and old ones cost no model call', async () => {
+  const purposes = [];
+  const f = rig({ capability: true, defer: true, extra: { neo: { enabled: true }, merging: { enabled: true }, duplicateThreshold: 1.01 }, llm: { async complete(params) { purposes.push(params.purpose); return { text: '[]', provider: 'test', model: 'test', usage: {} }; } } });
+  f.host.config = () => ({ agents: { list: [{ id: 'main', default: true }, { id: 'eva' }, { id: 'worker' }] }, bindings: [{ agentId: 'eva', match: { channel: 'telegram' } }] });
+  let day = 0;
+  const run = (agentId, sessionKey, inputProvenance) => {
+    const at = ['Monday', 'Tuesday', 'Wednesday', 'Friday', 'Saturday'][day++];
+    const messages = [`We decided to move the weekly planning meeting to ${at} from now on.`, `Noted: weekly planning moves to ${at}.`].map((content, i) => ({ role: i ? 'assistant' : 'user', content }));
+    const ctx = { agentId, sessionKey, workspaceDir: makeTempDir('queue-ws-'), trigger: 'user', ...(inputProvenance ? { inputProvenance } : {}) };
+    return f.internals.getCaptureTurn()({ success: true, sessionKey, messages }, ctx, { incognitoClassified: true });
+  };
+  const waiting = id => countPostTurnWork(f.baseDbPath, id);
+  try {
+    await run('worker', 'agent:worker:subagent:5f0c'); assert.equal(waiting('worker'), 0);
+    await run('worker', 'agent:worker:main', { kind: 'inter_session', sourceTool: 'sessions_send' }); assert.equal(waiting('worker'), 0);
+    await run('eva', 'agent:eva:subagent:5f0c'); assert.equal(waiting('eva'), 1);
+    await run('worker', 'agent:worker:main'); assert.equal(waiting('worker'), 1);
+    await run('worker', 'agent:worker:main', { kind: 'inter_session', sourceTool: 'subagent_announce' }); assert.equal(waiting('worker'), 2);
+
+    const [entry] = readdirSync(join(f.baseDbPath, POST_TURN_QUEUE_DIR, 'eva')).filter(name => name.endsWith('.json'));
+    const stored = JSON.parse(readFileSync(join(f.baseDbPath, POST_TURN_QUEUE_DIR, 'eva', entry), 'utf8'));
+    enqueuePostTurnWork(f.baseDbPath, 'main', { ...stored, sessionKey: 'agent:main:subagent:5f0c' });
+    purposes.length = 0;
+    await f.engine.jobs.run('post-turn-refine', 'main');
+    assert.equal(waiting('main'), 0); assert.deepEqual(purposes, []);
+  } finally { await f.engine.close({ budgetMs: 5000 }); }
 });

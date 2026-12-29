@@ -36,8 +36,8 @@ function capturingLogger() {
 // alten, dazu shared-user mit einem alten Treffer; dessen Identität wählt der
 // Test (identityA = eine Identität, identityB = Vormischung je Identität).
 async function recallYesterday(sharedIdentity, { extra = {}, trace = null } = {}) {
-  // runMergedNamespaceRecall nimmt die Systemzeit als now.
-  const today = Date.parse(new Date().toISOString().slice(0, 10) + "T00:00:00Z");
+  // runMergedNamespaceRecall nimmt die Systemzeit als now. „Gestern“ zählt in der Zeitzone des Systems, nur legacy in UTC.
+  const today = extra.temporalFilterMode === "legacy" ? new Date().setUTCHours(0, 0, 0, 0) : new Date().setHours(0, 0, 0, 0);
   const providers = new Map([
     [identityId(identityA), { embedQuery: async () => [1, 0] }],
     [identityId(identityB), { embedQuery: async () => [1, 0, 0] }],

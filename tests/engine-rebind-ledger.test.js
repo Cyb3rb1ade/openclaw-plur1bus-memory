@@ -10,7 +10,7 @@ import { join } from "node:path";
 
 import { makeTempDir } from "./helpers/temp-dir.js";
 import {
-  createRebindLedger, rebindLedgerPath, rebindLockPath, rebindsRoot, repairTornLastLine,
+  createRebindLedger, identityClaimFileName, rebindLedgerPath, rebindLockPath, rebindsRoot, repairTornLastLine,
 } from "../engine/memory-ops/rebind-ledger.js";
 
 const TIMEOUT = { timeout: 10_000 };
@@ -50,6 +50,28 @@ describe("rebind ledger", () => {
     assert.equal(rec.cards[0].cardId, "22222222-2222-4222-8222-222222222222");
     assert.equal(rec.cards[1].cardId, "33333333-3333-4333-8333-333333333333");
     assert.equal(readFileSync(path, "utf8").includes("torn"), false);
+  });
+
+  it("an identity claim whose write never finished does not block the identity", TIMEOUT, async () => {
+    const baseDbPath = join(makeTempDir("rebind-claim-torn-"), "store");
+    const warned = [];
+    const ledger = createRebindLedger({ baseDbPath, logger: { warn: (m) => warned.push(m) } });
+    const fromOwner = `user:v1:${"e".repeat(64)}`;
+    const toOwner = `user:v2:${"f".repeat(64)}`;
+    const dir = join(rebindsRoot(baseDbPath), "by-identity");
+    mkdirSync(dir, { recursive: true });
+    for (const left of ["", '{"v":1,"fromOwner":"user']) {
+      writeFileSync(join(dir, identityClaimFileName(fromOwner)), left);
+      assert.equal(ledger.readClaim(fromOwner), null);
+      await ledger.withLock({ exclusive: true }, async () => ledger.writeClaim(fromOwner, toOwner));
+      assert.equal(ledger.readClaim(fromOwner).toOwner, toOwner);
+    }
+    assert.deepEqual(readdirSync(dir), [identityClaimFileName(fromOwner)]);
+    assert.equal(warned.some((m) => m.includes(fromOwner)), false);
+    // A finished claim still binds, and a damaged finished one still stops.
+    assert.throws(() => ledger.writeClaim(fromOwner, `user:v2:${"0".repeat(64)}`), (e) => e.code === "identity-already-bound");
+    writeFileSync(join(dir, identityClaimFileName(fromOwner)), "{broken}\n");
+    assert.throws(() => ledger.readClaim(fromOwner), (e) => e.code === "storage");
   });
 
   it("duplicate card lines keep the first", TIMEOUT, () => {

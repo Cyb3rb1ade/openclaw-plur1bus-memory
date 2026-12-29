@@ -1,7 +1,8 @@
+import "./helpers/test-home.js";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import OpenAI from "openai";
@@ -195,17 +196,6 @@ function withTempPaths(t) {
   return { baseDbPath, workspaceDir };
 }
 
-function cleanCriticalPushTestState(t, agentId) {
-  const stateFile = join(
-    homedir(),
-    ".openclaw",
-    "memory",
-    "_critical-push-state",
-    `${agentId}.json`,
-  );
-  t.after(() => rmSync(stateFile, { force: true }));
-}
-
 function installEmbeddingStub(t) {
   const original = LocalTransformersEmbeddingProvider.prototype.embedPassage;
   LocalTransformersEmbeddingProvider.prototype.embedPassage = async () => makeVector(0.2);
@@ -278,7 +268,7 @@ test("control status reads aggregate LanceDB health without projecting memory co
   assert.equal(responses.length, 1);
   assert.equal(responses[0][0], true);
   const status = responses[0][1].status;
-  assert.deepStrictEqual(status.memoryHealth.cards.byAgent, [{ id: "health-agent", cards: 1 }]);
+  assert.deepStrictEqual(status.memoryHealth.cards.byAgent, [{ id: "health-agent", cards: 1, gcCards: 1 }]);
   assert.equal(status.memoryHealth.status, "ready");
   assert.equal(status.memoryHealth.storage.complete, true);
   assert.doesNotMatch(JSON.stringify(status), /control-health-memory-must-not-leak|baseDbPath/);
@@ -305,7 +295,7 @@ test("global memory_store merge uses the target agent OpenClaw default", async (
   await seedMemory(pluginModule, baseDbPath, agentId);
   const api = createApi(baseDbPath, {
     duplicateThreshold: 0.9999,
-    merging: { enabled: true, autoApply: true },
+    merging: { enabled: true, autoApply: true, policy: "semantic" },
     emotion: { t3: { enabled: false } },
   }, runtimeLlm);
   pluginModule.default.register(api, { importRouting: async () => routingCapability });
@@ -392,10 +382,12 @@ test("Obsidian command merge uses its session-bound runtime without agentId", as
 
   const pluginModule = await loadFreshPlugin();
   const sessionKey = `agent:${agentId}:telegram:default:direct:command-owner`;
-  await seedMemory(pluginModule, baseDbPath, agentId, { sessionKey });
+  await seedMemory(pluginModule, baseDbPath, agentId, {
+    sessionKey, scope: "workspace", workspaceId: memoryCtx.workspaceIdentity, workspaceKey: memoryCtx.workspaceIdentity,
+  });
   const api = createApi(baseDbPath, {
     duplicateThreshold: 0.9999,
-    merging: { enabled: true, autoApply: true },
+    merging: { enabled: true, autoApply: true, policy: "semantic" },
     obsidianBridge: obsidianConfig,
     emotion: { t3: { enabled: false } },
   }, {
@@ -425,6 +417,7 @@ test("Obsidian command merge uses its session-bound runtime without agentId", as
   };
 
   const result = await findCommand(api).handler({
+    lang: "en",
     args: `obsidian review apply ${bundleId}`,
     agentId,
     workspaceDir,
@@ -481,7 +474,7 @@ test("a merging feature model is a native override only for the merging call", a
   await seedMemory(pluginModule, baseDbPath, agentId);
   const api = createApi(baseDbPath, {
     duplicateThreshold: 0.9999,
-    merging: { enabled: true, autoApply: true, model: "native/merging-override" },
+    merging: { enabled: true, autoApply: true, policy: "semantic", model: "native/merging-override" },
     emotion: { t3: { enabled: false } },
   }, runtimeLlm);
   pluginModule.default.register(api, { importRouting: async () => routingCapability });
@@ -518,6 +511,7 @@ test("a complete feature-local direct override bypasses the OpenClaw runtime", a
     merging: {
       enabled: true,
       autoApply: true,
+      policy: "semantic",
       model: "direct/merging-model",
       baseUrl: "https://direct-merge.invalid/v1",
       apiKey: "direct-secret",
@@ -560,6 +554,7 @@ test("feature-local direct transport without a model is unavailable and makes no
     merging: {
       enabled: true,
       autoApply: true,
+      policy: "semantic",
       baseUrl: "https://partial-direct.invalid/v1",
     },
     emotion: { t3: { enabled: false } },
@@ -593,7 +588,7 @@ test("a missing OpenClaw runtime makes native merging fail soft", async (t) => {
   await seedMemory(pluginModule, baseDbPath, agentId);
   const api = createApi(baseDbPath, {
     duplicateThreshold: 0.9999,
-    merging: { enabled: true, autoApply: true },
+    merging: { enabled: true, autoApply: true, policy: "semantic" },
     emotion: { t3: { enabled: false } },
   });
   pluginModule.default.register(api, { importRouting: async () => routingCapability });
@@ -631,6 +626,7 @@ test("an unresolved feature-local credential makes no native or direct request",
     merging: {
       enabled: true,
       autoApply: true,
+      policy: "semantic",
       model: "direct/missing-credential",
       baseUrl: "https://missing-credential.invalid/v1",
       apiKey: `\${${missingEnv}}`,
@@ -663,7 +659,6 @@ test("an unresolved feature-local credential makes no native or direct request",
 for (const selectedModel of [null, "anthropic/haiku"]) test(`critical classifier uses the session runtime with ${selectedModel || "the unchanged default"}`, async (t) => {
   const { baseDbPath, workspaceDir } = withTempPaths(t);
   const agentId = `critical-session-${randomUUID()}`;
-  cleanCriticalPushTestState(t, agentId);
   const globalCalls = [];
   const sessionCalls = [];
   const globalRuntime = {
@@ -701,7 +696,7 @@ for (const selectedModel of [null, "anthropic/haiku"]) test(`critical classifier
     runtimeContext: { llm: sessionRuntime },
   });
 
-  assert.match(result.text, /^🧠 PLUR1BUS hat eine Erinnerung als möglicherweise besonders wichtig erkannt\./);
+  assert.equal(result.text, "NO_REPLY");
   assert.doesNotMatch(result.text, /"pushMessages"/);
   assert.equal(globalCalls.length, 0);
   assert.equal(sessionCalls.length, 1);
@@ -745,7 +740,6 @@ test("Critical Push leaves cards unclassified when no native runtime is availabl
 test("Critical Push direct override works without a host runtime", async (t) => {
   const { baseDbPath, workspaceDir } = withTempPaths(t);
   const agentId = `critical-direct-${randomUUID()}`;
-  cleanCriticalPushTestState(t, agentId);
   const memoryId = "88888888-8888-4888-8888-888888888888";
   const directCalls = [];
   installDirectOpenAiStub(t, directCalls, "person");
@@ -766,21 +760,24 @@ test("Critical Push direct override works without a host runtime", async (t) => 
   });
   pluginModule.default.register(api, { importRouting: async () => routingCapability });
 
+  let privateText;
   const result = await findCommand(api).handler({
     args: "internal classify-recent",
     agentId,
     channel: "cron",
+    deliverPrivate: async text => { privateText = text; return { sent: true }; },
     workspaceDir,
     workspaceKey: "workspace-critical-direct",
   });
   const stored = await readMemory(pluginModule, baseDbPath, agentId, memoryId);
 
-  assert.match(result.text, /^🧠 PLUR1BUS hat eine Erinnerung als möglicherweise besonders wichtig erkannt\./);
+  assert.equal(result.text, "NO_REPLY");
+  assert.match(privateText, /^🧠 PLUR1BUS hat eine Erinnerung als möglicherweise besonders wichtig erkannt\./);
   assert.doesNotMatch(result.text, /"pushMessages"/);
   assert.equal(result.presentation, undefined);
   assert.equal(result.presentationTextMode, undefined);
   assert.doesNotMatch(result.text, /crit:ok|crit:no|crit:edit/);
-  assert.match(result.text, /\/plur1bus critical accept /);
+  assert.match(privateText, /\/plur1bus critical accept /);
   assert.equal(directCalls.length, 1);
   assert.equal(directCalls[0].body.model, "direct/critical-model");
   assert.equal(stored.type, "person");
@@ -790,7 +787,6 @@ test("7.16.10 Critical Push sends one Telegram button message per card to the cr
   const { baseDbPath, workspaceDir } = withTempPaths(t);
   // Callback data carries the agent id, which must fit /^[A-Za-z0-9_-]{1,32}$/.
   const agentId = `crit-btn-${randomUUID().slice(0, 8)}`;
-  cleanCriticalPushTestState(t, agentId);
   const memoryId = "99999999-9999-4999-8999-999999999999";
   const directCalls = [];
   installDirectOpenAiStub(t, directCalls, "person");
@@ -845,19 +841,17 @@ test("7.16.10 Critical Push sends one Telegram button message per card to the cr
   assert.equal(sent[0].accountId, "bot-a", "the bot account comes from the agent's telegram binding");
   assert.equal(sent[0].cfg, api.config);
   const [accept, reject] = sent[0].payload.channelData.telegram.buttons[0];
-  assert.match(accept.callback_data, new RegExp(`^plurc:a:${agentId}:[0-9a-f]+$`));
-  assert.match(reject.callback_data, new RegExp(`^plurc:r:${agentId}:[0-9a-f]+$`));
+  assert.match(accept.callback_data, new RegExp(`^plurc:A:${agentId}:[A-Za-z0-9_-]{22}$`));
+  assert.match(reject.callback_data, new RegExp(`^plurc:R:${agentId}:[A-Za-z0-9_-]{22}$`));
   assert.match(JSON.stringify(api.logger.calls), /button push sent=1/);
   assert.equal(directCalls.length, 1);
 });
 
-// Engine-level: classify-recent against a stub host whose pushCriticalButtons
-// capability is absent, throws, or returns something incomplete. Every case
-// keeps the plain cron text (formatClassifierCronReply) as before 7.16.10.
+// A standalone registry run has no private text transport. Button delivery
+// still runs, but a remaining preview must never enter the job result.
 async function runClassifyRecentOnStubHost(t, capabilities) {
   const { baseDbPath, workspaceDir } = withTempPaths(t);
   const agentId = `crit-cap-${randomUUID().slice(0, 8)}`;
-  cleanCriticalPushTestState(t, agentId);
   const memoryId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
   installDirectOpenAiStub(t, [], "person");
   const pluginModule = await loadFreshPlugin();
@@ -896,13 +890,12 @@ async function runClassifyRecentOnStubHost(t, capabilities) {
   return { output: run.output, logger };
 }
 
-test("engine classify-recent without a pushCriticalButtons capability replies with the cron text", async (t) => {
+test("engine classify-recent without a pushCriticalButtons capability keeps the preview private", async (t) => {
   const { output } = await runClassifyRecentOnStubHost(t, undefined);
-  assert.match(output.text, /^🧠 PLUR1BUS hat eine Erinnerung als möglicherweise besonders wichtig erkannt\./);
-  assert.match(output.text, /\/plur1bus critical accept /);
+  assert.deepEqual(output, { text: "NO_REPLY" });
 });
 
-test("engine classify-recent falls back to the cron text and warns when the capability throws", async (t) => {
+test("engine classify-recent stays quiet and warns when the capability throws", async (t) => {
   const calls = [];
   const { output, logger } = await runClassifyRecentOnStubHost(t, {
     async pushCriticalButtons(params) {
@@ -911,20 +904,19 @@ test("engine classify-recent falls back to the cron text and warns when the capa
     },
   });
   assert.equal(calls.length, 1, "the capability is asked once");
-  assert.match(output.text, /^🧠 PLUR1BUS hat eine Erinnerung als möglicherweise besonders wichtig erkannt\./);
+  assert.deepEqual(output, { text: "NO_REPLY" });
   assert.match(JSON.stringify(logger.calls), /button push failed: Error textLen=\d+ sha=[0-9a-f]{12}/);
   assert.ok(!JSON.stringify(logger.calls).includes("third-party host exploded"), "the host error message stays out of the log");
 });
 
-test("engine classify-recent keeps the cron text when the capability returns no unsentTexts", async (t) => {
+test("engine classify-recent stays quiet when the capability returns no unsentTexts", async (t) => {
   const { output } = await runClassifyRecentOnStubHost(t, {
     async pushCriticalButtons() { return { sent: 1 }; },
   });
-  assert.match(output.text, /^🧠 PLUR1BUS hat eine Erinnerung als möglicherweise besonders wichtig erkannt\./);
-  assert.match(output.text, /\/plur1bus critical accept /);
+  assert.deepEqual(output, { text: "NO_REPLY" });
 });
 
-test("engine classify-recent keeps the cron text when the capability returns null", async (t) => {
+test("engine classify-recent stays quiet when the capability returns null", async (t) => {
   const calls = [];
   const { output } = await runClassifyRecentOnStubHost(t, {
     async pushCriticalButtons(args) {
@@ -932,23 +924,20 @@ test("engine classify-recent keeps the cron text when the capability returns nul
       return null;
     },
   });
-  assert.match(output.text, /^🧠 PLUR1BUS hat eine Erinnerung als möglicherweise besonders wichtig erkannt\./);
-  assert.match(output.text, /\/plur1bus critical accept /);
+  assert.deepEqual(output, { text: "NO_REPLY" });
   assert.equal(calls.length, 1, "capability is called exactly once");
   assert.equal(typeof calls[0].agentId, "string", "agentId is a string");
   assert.equal(typeof calls[0].warning, "string", "warning is a string");
   assert(("commandCtx" in calls[0]), "commandCtx is present");
 });
 
-test("engine classify-recent keeps the cron text when nothing was sent", async (t) => {
+test("engine classify-recent stays quiet when nothing was sent", async (t) => {
   const { output } = await runClassifyRecentOnStubHost(t, {
     async pushCriticalButtons() {
       return { sent: 0, unsentTexts: ["x"], reason: "no_telegram_target" };
     },
   });
-  assert.match(output.text, /^🧠 PLUR1BUS hat eine Erinnerung als möglicherweise besonders wichtig erkannt\./);
-  assert.match(output.text, /\/plur1bus critical accept /);
-  assert.match(output.text, /Alex Example/, "output includes the fallback cron text, not the unsentTexts");
+  assert.deepEqual(output, { text: "NO_REPLY" });
 });
 
 test("engine classify-recent answers NO_REPLY when every card went out with buttons", async (t) => {
@@ -960,13 +949,13 @@ test("engine classify-recent answers NO_REPLY when every card went out with butt
   assert.equal(output.text, "NO_REPLY");
 });
 
-test("engine classify-recent sends only the unsent cards as text", async (t) => {
+test("engine classify-recent withholds unsent cards without a private transport", async (t) => {
   const { output } = await runClassifyRecentOnStubHost(t, {
     async pushCriticalButtons() {
       return { sent: 1, unsentTexts: ["Rest-Karte E3"] };
     },
   });
-  assert.match(output.text, /Rest-Karte E3/);
+  assert.deepEqual(output, { text: "NO_REPLY" });
   assert(!output.text.includes("Alex Example"), "output does not include the seeded memory");
 });
 
@@ -1305,7 +1294,7 @@ test("host policy denial is attempted once and never retried", async (t) => {
   });
   const api = createApi(baseDbPath, {
     duplicateThreshold: 0.9999,
-    merging: { enabled: true, autoApply: true },
+    merging: { enabled: true, autoApply: true, policy: "semantic" },
     emotion: { t3: { enabled: false } },
   }, runtimeLlm);
   pluginModule.default.register(api, { importRouting: async () => routingCapability });
@@ -1344,7 +1333,7 @@ test("native model policy denial is attempted once without a fallback model", as
   });
   const api = createApi(baseDbPath, {
     duplicateThreshold: 0.9999,
-    merging: { enabled: true, autoApply: true, model: "blocked/primary-override" },
+    merging: { enabled: true, autoApply: true, policy: "semantic", model: "blocked/primary-override" },
     emotion: { t3: { enabled: false } },
   }, runtimeLlm);
   pluginModule.default.register(api, { importRouting: async () => routingCapability });

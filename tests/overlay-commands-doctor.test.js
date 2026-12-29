@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { runOverlayAuditCommand } from "../lib/overlay-commands.js";
 import { InterpretationOverlayStore } from "../lib/interpretation-overlay.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
+import { fencedJson } from "./helpers/fenced-json.js";
 
 const access = { memoryCtx: { agentId: "agent-a" }, readableIds: ids => new Set(ids) };
 
@@ -23,7 +24,7 @@ describe("overlay-commands doctor", () => {
         access,
         doctorCfg: { enabled: true, maxAgeDays: 90 },
       });
-      const parsed = JSON.parse(result.text);
+      const parsed = fencedJson(result.text);
       assert.strictEqual(parsed.type, "summary");
       assert.strictEqual(parsed.totalOverlays, 0);
     } finally {
@@ -44,7 +45,7 @@ describe("overlay-commands doctor", () => {
         access,
         doctorCfg: { enabled: true, maxAgeDays: 90 },
       });
-      const parsed = JSON.parse(result.text);
+      const parsed = fencedJson(result.text);
       assert.strictEqual(parsed.type, "memory");
       assert.strictEqual(parsed.memoryId, "custom-mem-123");
       assert.strictEqual(parsed.active.length, 1);
@@ -66,7 +67,7 @@ describe("overlay-commands doctor", () => {
         access,
         doctorCfg: { enabled: true, maxAgeDays: 90 },
       });
-      const parsed = JSON.parse(result.text);
+      const parsed = fencedJson(result.text);
       assert.strictEqual(parsed.type, "memory");
       assert.strictEqual(parsed.memoryId, "m1");
       assert.strictEqual(parsed.active.length, 1);
@@ -90,7 +91,7 @@ describe("overlay-commands doctor", () => {
         access,
         doctorCfg: { enabled: true, maxAgeDays: 90 },
       });
-      const parsed = JSON.parse(result.text);
+      const parsed = fencedJson(result.text);
       assert.strictEqual(parsed.type, "overlay");
       assert.strictEqual(parsed.overlayId, id);
       assert.strictEqual(parsed.found, true);

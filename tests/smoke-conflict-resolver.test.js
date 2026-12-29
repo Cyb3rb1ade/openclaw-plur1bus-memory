@@ -110,3 +110,23 @@ describe("conflict-resolver", () => {
     assert.strictEqual(result.note, "no_eligible_conflicts");
   });
 });
+
+it("O-28 keeps conflict evidence out of both logs and restores the approved choice", async () => {
+  const { appendConflictLog } = await import("../engine/commands/command-helpers.js");
+  const { findResolvableConflict, resolutionApplyText } = await import("../lib/jobs/apply-conflict-resolution.js");
+  const dir = makeTempDir("conflict-evidence-");
+  const id = "22222222-2222-4222-8222-222222222222";
+  appendConflictLog(dir, {
+    timestamp: new Date(1).toISOString(), existingMemoryId: id, newMemoryId: null,
+    newText: "private-version-b", existingText: "private-version-a",
+  });
+  const result = await runConflictResolver({
+    workspaceDir: dir, llmCfg: { model: "test" },
+    callLlm: async () => JSON.stringify({ resolution: "keep_b", confidence: .98, reason: "private-reason" }),
+  });
+  assert.equal(result.resolved, 1);
+  for (const name of ["conflict-log.jsonl", "conflict-resolved.jsonl"]) {
+    assert.doesNotMatch(readFileSync(join(dir, ".adaptive-learning", name), "utf8"), /private-/);
+  }
+  assert.equal(resolutionApplyText(findResolvableConflict(dir, id)), "private-version-b");
+});

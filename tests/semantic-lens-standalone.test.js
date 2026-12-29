@@ -27,9 +27,6 @@ function fixture(rows = [row("source"), row("target")]) {
   const storage = semanticLensStorage(baseDbPath, requestContext);
   const db = {
     async *scanActiveBatches() { for (const entry of rows) yield [entry]; },
-    async search(vector) {
-      return rows.filter(r => r.vector[0] === vector[0]).map(entry => ({ entry, score: 1 }));
-    },
   };
   const options = { baseDbPath, workspaceDir, requestContext };
   return { ...options, storage, db, rows,
@@ -206,16 +203,20 @@ test("Engine.jobs refreshes Lens for Engine.recall with no Obsidian and no exist
 test("failed Lens searches log a content-free warning and retry before publication", async () => {
   const f = fixture();
   const warnings = [];
-  const search = f.db.search;
+  const scan = f.db.scanActiveBatches;
+  let scans = 0;
   f.db.logger = { warn: line => warnings.push(line) };
-  f.db.search = async () => { throw new Error("private orchard text"); };
+  f.db.scanActiveBatches = () => {
+    if (++scans > 1) throw new Error("private orchard text");
+    return scan();
+  };
   const failed = await f.refresh();
   assert.equal(failed.errors, 2);
-  assert.equal(warnings.length, 2);
+  assert.equal(warnings.length, 1);
   assert.match(warnings[0], /semantic-lens.search/);
   assert.doesNotMatch(warnings.join(" "), /private|orchard/);
   assert.equal(existsSync(f.storage.path), false);
-  f.db.search = search;
+  f.db.scanActiveBatches = scan;
   assert.equal((await f.refresh()).processed, 2);
   assert.equal(f.load().path, f.storage.path);
 });

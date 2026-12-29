@@ -11,7 +11,7 @@ import { mkdtempSync, writeFileSync, mkdirSync, existsSync, readFileSync } from 
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
-  syncWorkspace,
+  syncWorkspace, stableContentHash,
   bridgePaths,
 } from "../lib/obsidian-bridge.js";
 import { parseObsidianCommandPlan } from "../lib/obsidian-mutation-policy.js";
@@ -91,9 +91,28 @@ describe("obsidian-apply", () => {
       applyApproved: true,
       approvedPaths: "all",
       mutationPolicy: applyPolicy(dir),
-      memoryStore: async () => ({ details: { id: "mem-123" } }),
+      memoryStore: async () => ({ details: { action: "stored", id: "mem-123" } }),
     });
     assert.ok(!result.actions.some(a => a.action === "vault_not_confirmed"), "should not block confirmed vault");
+  });
+
+  it("V2-18: a frontmatter-only edit during storage leaves an open UUID conflict", async () => {
+    const dir = makeTempDir("plur1bus-obs-");
+    const ws = makeWorkspace(dir);
+    const rel = "memory/cards/test.md";
+    const note = "---\nplur1bus_type: memory_card\nworkspace_id: test-ws\nagent_id: test-agent\ncategory: fact\nimportance: 0.7\nscope: workspace\nsource_kind: obsidian\nsync_status: validated\ncontent_hash: " + stableContentHash("Test memory content.") + "\n---\nTest memory content.";
+    writeNote(dir, rel, note);
+    const edited = note.replace("0.7", "0.9");
+    const result = await syncWorkspace(ws, {
+      dryRun: false, backupBeforeApply: true, applyApproved: true, approvedPaths: "all", mutationPolicy: applyPolicy(dir),
+      memoryStore: async () => {
+        writeNote(dir, rel, edited);
+        return { details: { action: "stored", id: "mem-789" } };
+      },
+    });
+    assert.equal(readFileSync(join(dir, rel), "utf8"), edited);
+    assert.ok(result.actions.some(a => a.action === "sync_conflict"));
+    assert.equal(JSON.parse(readFileSync(bridgePaths(ws).conflictLog)).memoryId, "mem-789");
   });
 
   it("creates backup, manifest and audit log on apply", async () => {
@@ -125,7 +144,7 @@ describe("obsidian-apply", () => {
       applyApproved: true,
       approvedPaths: "all",
       mutationPolicy: applyPolicy(dir),
-      memoryStore: async () => ({ details: { id: "mem-456" } }),
+      memoryStore: async () => ({ details: { action: "stored", id: "mem-456" } }),
     });
 
     assert.ok(result.manifestFiles > 0, "should have manifest files");

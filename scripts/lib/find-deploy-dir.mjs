@@ -4,14 +4,14 @@
  * verify-plugin-deploy.mjs). Both must agree on where the deployed
  * extension lives, or they silently drift and check different directories.
  *
- * No root/home assumptions: works for any invoking user via node:os
- * homedir() (which resolves to that user's own $HOME, root or not — never
- * a hardcoded /root path). PLUR1BUS_DEPLOY always wins when set.
+ * No root/home assumptions: openclawStateDir() follows the environment of
+ * the running host for any invoking user, never a hardcoded /root path.
+ * PLUR1BUS_DEPLOY always wins when set.
  */
 
 import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
+import { openclawStateDir } from "../../lib/store-location.js";
 
 /**
  * @param {string} repoDir — repo root to read openclaw.plugin.json from
@@ -26,10 +26,10 @@ export function findDeployDir(repoDir) {
     pluginId = JSON.parse(readFileSync(join(repoDir, "openclaw.plugin.json"), "utf8")).id ?? pluginId;
   } catch { /* default */ }
 
-  const openclawHome = process.env.OPENCLAW_HOME || join(homedir(), ".openclaw");
+  const openclawHome = openclawStateDir();
   // extensions/<pluginId> is the real deployed-plugin location on every
   // production install; the bare openclaw-plur1bus-memory checkout path is
-  // only ever a repo clone dropped straight into $OPENCLAW_HOME (dev/manual
+  // only ever a repo clone dropped straight into the state directory (dev/manual
   // setups). Check the real deploy location first so a stray checkout dir
   // never masks the actual installed extension.
   const extensionsCandidate = join(openclawHome, "extensions", pluginId);

@@ -8,8 +8,8 @@
 
 import { createInterface } from "node:readline/promises";
 import { once } from "node:events";
-import { stdin, stdout } from "node:process";
-import { fileURLToPath } from "node:url";
+import { stderr, stdin } from "node:process";
+import { isMain } from "./lib/is-main.mjs";
 
 // A specifier relative to this module, not a filesystem path: on win32 an
 // absolute Windows path is no valid ESM specifier (ERR_UNSUPPORTED_ESM_URL_SCHEME).
@@ -43,7 +43,6 @@ const EMBEDDING_OPTIONS = [
 const ADVANCED_RERANKER_MODELS = [
   "Alibaba-NLP/gte-reranker-modernbert-base",
   "jinaai/jina-reranker-v2-base-multilingual",
-  "mixedbread-ai/mxbai-rerank-base-v2",
 ];
 
 export function buildWizardOptions(type, { lang: _l = "en" } = {}) {
@@ -62,7 +61,8 @@ export function formatWizardOption(type, key, { lang: l = "en" } = {}) {
 // ─── CLI-Wizard: nur bei direktem Aufruf ─────────────────────────────────────
 
 async function main() {
-  const rl = createInterface({ input: stdin, output: stdout });
+  // Prompts go to stderr like the other texts, stdout holds only the JSON.
+  const rl = createInterface({ input: stdin, output: stderr });
   let inputClosed = false;
   rl.once("close", () => {
     inputClosed = true;
@@ -217,8 +217,8 @@ async function main() {
       }
       let idx;
       while (idx === undefined) {
-        const adv = await askLine("[a/b/c]: ");
-        const candidateIndex = ["a", "b", "c"].indexOf(adv);
+        const adv = await askLine("[a/b]: ");
+        const candidateIndex = ["a", "b"].indexOf(adv);
         if (candidateIndex !== -1) {
           idx = candidateIndex;
         } else {
@@ -246,7 +246,7 @@ async function main() {
   }
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   main().then(() => process.exit(0)).catch(e => {
     console.error(`[wizard] Fehler: ${e.message}`);
     process.exit(1);

@@ -14,22 +14,31 @@ describe("gc-job timeout", () => {
     // Minimal marker so listAgentIds finds it.
     writeFileSync(join(agentDir, "memories.lance"), "", "utf8");
 
+    let releaseScan;
+    let scanSettled = false;
     const dbPool = {
       getDb: () => ({
-        scanActive: () => new Promise(() => {}), // never resolves
+        scanActive: () => new Promise((resolve) => {
+          releaseScan = () => { scanSettled = true; resolve([]); };
+        }),
       }),
     };
 
-    const result = await runGcJob({
+    const runPromise = runGcJob({
       baseDbPath: dir,
       dbPool,
       policy: { maxMemoryCount: 100 },
-      timeoutMs: 50,
+      timeoutMs: 30,
     });
+    await new Promise((r) => setTimeout(r, 60));
+    assert.strictEqual(scanSettled, false);
+    releaseScan();
+    const result = await runPromise;
 
+    assert.strictEqual(scanSettled, true);
     assert.strictEqual(result.ok, false);
     assert.strictEqual(result.reason, "timeout");
-    assert.strictEqual(result.timeoutMs, 50);
+    assert.strictEqual(result.timeoutMs, 30);
   });
 
   it("completes normally when scanActive is fast", async () => {

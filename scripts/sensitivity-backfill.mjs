@@ -13,57 +13,46 @@
  *   node scripts/sensitivity-backfill.mjs --agent main --apply --snapshot ~/.openclaw/.snapshots/plur1bus-YYYYMMDD-HHMMSS
  *
  * Options: --agent <id> (repeatable, required), --dry-run (default) | --apply,
- * --base <dir> (default ~/.openclaw/memory/lancedb-namespaced), --snapshot <dir>
+ * --base <dir> (default: the configured store), --snapshot <dir>
  * (required with --apply), --batch <n> (ids per update, default 200), --json,
  * --allow-running-gateway (only for copies outside ~/.openclaw).
- * --apply refuses to run while the gateway is up (systemd or process list).
+ * --apply refuses to run while the gateway is up (systemd or process list), and
+ * when that cannot be told.
  */
 
-import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, readdirSync } from "node:fs";
-import { homedir } from "node:os";
+import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createRequire } from "node:module";
 
+import { hostAgentId } from "../lib/featureModels.js";
+import { openExistingMemories } from "../lib/providers/dimension-guard.js";
 import { classifySensitivityByRules } from "../lib/sensitivity.js";
 import { appendDestructiveOpLog, safeAgentId } from "../lib/sql-safety.js";
+import { configuredStoreRoot, configuredWriterRoot, liveStoreRoots, openclawStateDir, readPluginConfigFile, snapshotWriterRoots } from "../lib/store-location.js";
+import { isInsideDir } from "./neo-origin-backfill.mjs";
+import { detectGatewayRunning, gatewayRefusal } from "./lib/gateway-process.mjs";
+import { parseScriptArgs, positiveInteger } from "./lib/cli-args.mjs";
+import { isMain } from "./lib/is-main.mjs";
 
 const require = createRequire(import.meta.url);
 
 function parseArgs(argv) {
-  const opts = { agents: [], apply: false, base: join(homedir(), ".openclaw", "memory", "lancedb-namespaced"), snapshot: "", batch: 200, json: false, allowRunningGateway: false };
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
-    if (a === "--agent") opts.agents.push(safeAgentId(argv[++i]));
-    else if (a === "--apply") opts.apply = true;
-    else if (a === "--dry-run") opts.apply = false;
-    else if (a === "--base") opts.base = resolve(argv[++i]);
-    else if (a === "--snapshot") opts.snapshot = resolve(argv[++i]);
-    else if (a === "--batch") opts.batch = Math.max(1, Math.min(1000, Number(argv[++i]) || 200));
-    else if (a === "--json") opts.json = true;
-    else if (a === "--allow-running-gateway") opts.allowRunningGateway = true;
-    else throw new Error(`unknown argument: ${a}`);
-  }
-  if (opts.agents.length === 0) throw new Error("--agent <id> is required");
-  return opts;
-}
-
-function gatewayRunning() {
-  let systemd = "unknown";
-  try {
-    systemd = execFileSync("systemctl", ["--user", "is-active", "openclaw-gateway"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
-  } catch (error) {
-    systemd = String(error?.stdout || "").trim() || "unknown";
-  }
-  let processes = 0;
-  for (const name of readdirSync("/proc")) {
-    if (!/^\d+$/.test(name) || Number(name) === process.pid) continue;
-    try {
-      const args = readFileSync(`/proc/${name}/cmdline`, "utf8").split("\0").filter(Boolean);
-      if (args.includes("gateway") && args.some((part) => /openclaw/.test(part))) processes++;
-    } catch { /* gone */ }
-  }
-  return ["active", "activating", "reloading", "deactivating"].includes(systemd) || processes > 0;
+  const { values } = parseScriptArgs(argv, {
+    agent: { type: "string", multiple: true }, apply: { type: "boolean" }, "dry-run": { type: "boolean" },
+    base: { type: "string" }, snapshot: { type: "string" }, batch: { type: "string" }, json: { type: "boolean" },
+    "allow-running-gateway": { type: "boolean" },
+  });
+  if (values.apply && values["dry-run"]) throw new Error("--dry-run and --apply cannot be combined");
+  if (!values.agent) throw new Error("--agent <id> is required");
+  return {
+    agents: values.agent.map((agent) => hostAgentId(safeAgentId(agent))),
+    apply: values.apply === true,
+    base: values.base ? resolve(values.base) : "",
+    snapshot: values.snapshot ? resolve(values.snapshot) : "",
+    batch: Math.min(1000, positiveInteger(values.batch, "--batch") ?? 200),
+    json: values.json === true,
+    allowRunningGateway: values["allow-running-gateway"] === true,
+  };
 }
 
 /**
@@ -95,18 +84,30 @@ export async function backfillTable(table, { apply = false, batch = 200 } = {}) 
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
+  const home = openclawStateDir();
+  let storeRoot = null;
+  try {
+    const config = readPluginConfigFile(home);
+    storeRoot = configuredStoreRoot(config, home);
+    opts.base ||= configuredWriterRoot(config, home);
+  } catch (error) {
+    if (!opts.base) throw error;
+    console.error(`sensitivity-backfill: ${error.message}; using --base ${opts.base}`);
+  }
   if (opts.apply) {
-    // Nur Kopien außerhalb von ~/.openclaw dürfen bei laufendem Gateway geschrieben werden.
-    const outsideHome = !opts.base.startsWith(join(homedir(), ".openclaw"));
-    if (gatewayRunning() && !(opts.allowRunningGateway && outsideHome)) throw new Error("gateway is running; stop it before --apply");
+    // Nur Kopien außerhalb von ~/.openclaw und dem konfigurierten Store dürfen bei laufendem Gateway geschrieben werden.
+    const gateway = detectGatewayRunning();
+    if (gateway.running && (!opts.allowRunningGateway || liveStoreRoots().some((root) => isInsideDir(root, opts.base)))) throw new Error(gatewayRefusal(gateway));
     if (!opts.snapshot || !existsSync(opts.snapshot)) throw new Error("--apply needs --snapshot <existing snapshot dir> (scripts/backup-snapshot.sh)");
+    const roots = snapshotWriterRoots(opts.snapshot, { writerRoot: opts.base, storeRoot: storeRoot ?? opts.base, stateDir: home });
+    for (const agent of opts.agents) {
+      if (!roots.some((root) => existsSync(join(root, agent, "memories.lance")))) throw new Error(`snapshot ${opts.snapshot} holds no table for agent ${agent}; take one with scripts/backup-snapshot.sh`);
+    }
   }
   const lancedb = require("@lancedb/lancedb");
   const report = [];
   for (const agent of opts.agents) {
-    const dir = join(opts.base, agent);
-    const db = await lancedb.connect(dir);
-    const table = await db.openTable("memories");
+    const { table } = await openExistingMemories(join(opts.base, agent), lancedb);
     if (opts.apply) appendDestructiveOpLog(join(opts.base, ".."), { timestamp: new Date().toISOString(), op: "sensitivity-backfill", phase: "started", agent, snapshot: opts.snapshot });
     const result = await backfillTable(table, { apply: opts.apply, batch: opts.batch });
     if (opts.apply) appendDestructiveOpLog(join(opts.base, ".."), { timestamp: new Date().toISOString(), op: "sensitivity-backfill", phase: "committed", agent, written: result.written });
@@ -117,6 +118,6 @@ async function main() {
   else for (const r of report) console.log(`${r.agent}: ${r.rows} rows, ${r.unclassified} unclassified → banal ${r.byLevel.banal}, personal ${r.byLevel.personal}, confidential ${r.byLevel.confidential}${opts.apply ? `, written ${r.written}` : " (dry run)"}`);
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (isMain(import.meta.url)) {
   main().catch((error) => { console.error(`sensitivity-backfill: ${error?.message || error}`); process.exit(1); });
 }

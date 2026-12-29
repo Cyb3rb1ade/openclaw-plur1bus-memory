@@ -89,6 +89,15 @@ test("administrators: loading, error and the unconfigured start", () => {
   everyRequestValid(calls);
 });
 
+test("N58-C-3: a first enable that waits for the restart shows the restart and can be taken back", () => {
+  const { node, calls } = setup({ data: { ok: true, configured: false, enabled: false, restartRequired: true } });
+  assert.ok(node.querySelector("[data-media-restart]"));
+  assert.equal(node.querySelector("[data-media-empty]"), null);
+  action(node, "disable").click();
+  assert.deepEqual(calls.map((c) => c.request), [{ operation: "disable" }]);
+  everyRequestValid(calls);
+});
+
 test("no paths, texts or foreign keys appear in the DOM", () => {
   const { node } = setup({ last: { ok: true, code: "enabled", text: "Gespeichert." } });
   for (const secret of [SECRET_PATH, SECRET_TEXT, "holiday", "transcript"]) assert.equal(node.textContent.includes(secret), false, secret);
@@ -515,6 +524,8 @@ test("model fields have a visible label; the placeholder shows a harmless curren
   d.instance.endpoints[0].media.description.model = SECRET_PATH;
   const s = setup({ data: d });
   assert.equal(field(s.node, "model:gpu1:mediaEmbedding").getAttribute("placeholder"), "aktuell: gemma-embed:2b");
+  d.instance.endpoints[0].media.embedding.model = "embeddinggemma2,cpu";
+  assert.equal(field(setup({ data: d }).node, "model:gpu1:mediaEmbedding").getAttribute("placeholder"), "aktuell: embeddinggemma2,cpu");
   assert.equal(field(s.node, "model:gpu1:description").getAttribute("placeholder"), "Standard des Profils");
   assert.equal(s.node.textContent.includes("holiday"), false);
 });
@@ -834,7 +845,7 @@ test("the DOM shows numbers and codes only: no run id, no path, no token, no con
   assert.match(text, /umgeschaltet/);
   assert.match(text, /alte Generation: 6 Zeilen zurückgeblieben/);
   assert.doesNotMatch(text, /Stand \d/, "the register epoch is not shown");
-  assert.match(text, /4 wartend \(Grenze 200, 1 abgewiesen\)/);
+  assert.match(text, /4 wartend \(Grenze 200 je Medienart, 1 abgewiesen\)/);
   assert.match(text, /Die Prüfung nach dem Umschalten ist fehlgeschlagen/);
   assert.match(text, /CPU-Messungen/);
 });
@@ -861,6 +872,11 @@ test("progress of a running copy: percent, rows, eta; paused and active are show
   assert.match(line, /Durchgang 2/);
   assert.match(line, /noch etwa 2 min/);
   assert.match(line, /aktiv/);
+});
+
+test("N55-B-2: a copy cut off while validating is offered as a resume, not as a start", () => {
+  const s = setup({ data: withReembed(reembedStatus({ state: "validating", can: { run: true } })) });
+  assert.equal(action(s.node, "reembed-run").textContent, "Fortsetzen");
 });
 
 test("restart banner after switching: names the quiet-time restart; readers see the state line", () => {
@@ -1039,7 +1055,7 @@ test("every refusal code of the media switch has a mediaCode text in English and
   const literal = [...readFileSync(new URL("../lib/media/reembed-switch.js", import.meta.url), "utf8").matchAll(/refuse\("([a-z_]+)"/g)].map((m) => m[1]);
   for (const lang of ["en", "de"]) {
     const t = createTranslator(lang).t;
-    for (const code of new Set([...PASS_CODES, ...literal])) assert.notEqual(t(`mediaCode_${code}`, { code }), `mediaCode_${code}`, `${lang}: ${code}`);
+    for (const code of new Set([...PASS_CODES, ...literal, "provider_unavailable", "provider_quota_exhausted", "target_damaged"])) assert.notEqual(t(`mediaCode_${code}`, { code }), `mediaCode_${code}`, `${lang}: ${code}`);
   }
 });
 

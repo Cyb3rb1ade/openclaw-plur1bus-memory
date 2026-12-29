@@ -12,6 +12,7 @@ import { join, relative, sep } from "node:path";
 
 import { makeTempDir } from "./helpers/temp-dir.js";
 import { createDbAdapter } from "../lib/db-adapter.js";
+import { TimeoutError } from "../lib/with-timeout.js";
 import {
   ensureSharedPoolFtsIndexes,
   findSharedPoolTableDirs,
@@ -182,7 +183,10 @@ describe("consolidate-daily and build-fts-index wiring", () => {
     const src = readFileSync(new URL("../engine/jobs/internal-job-bodies.js", import.meta.url), "utf8");
     assert.match(src, /const ftsIndexWanted = lexicalArmWantsIndex\(cfg\)/);
     assert.match(src, /ftsIndexWanted \? \{ ensureFtsIndex: true \} : \{\}/);
-    assert.match(src, /if \(ftsIndexWanted\) \{[\s\S]*?ensureSharedPoolFtsIndexes\(\{ baseDbPath, logger: host\.logger \}\)/);
+    assert.match(
+      src,
+      /if \(ftsIndexWanted\) \{[\s\S]*?ensureSharedPoolFtsIndexes\(\{[\s\S]*?baseDbPath:\s*sharedBaseDir \|\| baseDbPath,[\s\S]*?logger:\s*host\.logger,[\s\S]*?writeGate:[\s\S]*?memoryMaintenanceGate\.assertWritable/,
+    );
   });
 
   it("--all includes the shared pools but no other dot or underscore directory", () => {
@@ -201,5 +205,71 @@ describe("consolidate-daily and build-fts-index wiring", () => {
   it("the new module ships in DEPLOY_FILES", async () => {
     const { DEPLOY_FILES } = await import("../scripts/lib/deploy-integrity.mjs");
     assert.ok(DEPLOY_FILES.includes("lib/fts-index-maintenance.js"));
+  });
+
+  it("N19-2-3 waits for timed-out FTS index build settlement before closing handles or releasing optimize lock", async () => {
+    // 1) Shared pool: table.close() / db.close() must wait until timed-out build settles
+    const { base, user } = makeBase();
+    const events = [];
+    const buildGate = Promise.withResolvers();
+    const fakeTable = {
+      async listIndices() { return []; },
+      async createIndex() {
+        events.push("build:start");
+        await buildGate.promise;
+        events.push("build:settled");
+      },
+      close() { events.push("table:close"); },
+    };
+    const fakeLancedb = {
+      Index: { fts: (o) => ({ fts: o }) },
+      async connect(dir) {
+        if (dir !== user) throw new Error("skip");
+        return {
+          async openTable() { return fakeTable; },
+          close() { events.push("db:close"); },
+        };
+      },
+    };
+    const p = ensureSharedPoolFtsIndexes({ baseDbPath: base, lancedb: fakeLancedb, timeoutMs: 15, logger: { warn() {}, debug() {} } });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.deepEqual(events, ["build:start"], "handles must not close while timed-out createIndex is still running");
+    buildGate.resolve();
+    const summary = await p;
+    // The other pool cannot be opened. This build ended late, but it ended well.
+    assert.deepEqual([summary.failed, summary.built], [1, 1]);
+    assert.deepEqual(events, ["build:start", "build:settled", "table:close", "db:close"]);
+
+    // 2) Agent table optimizeTable: lock stays held until timed-out ensureAgentFtsIndex settles
+    const optEvents = [];
+    const optGate = Promise.withResolvers();
+    const optTable = {
+      async stats() { return { fragmentStats: { numFragments: 1 } }; },
+      async optimize() { optEvents.push("optimize"); return {}; },
+      async listIndices() { return []; },
+      async createIndex() {
+        optEvents.push("fts:start");
+        const settlement = optGate.promise.then(() => { optEvents.push("fts:settled"); });
+        throw new TimeoutError("db-adapter.ftsIndex:main", 60_000, settlement);
+      },
+    };
+    const adapter = createDbAdapter({
+      getTable: async () => optTable,
+      logger: { info() {}, warn() {}, debug() {} },
+    });
+    const r1 = await adapter.optimizeTable("main", { timeoutMs: 20_000, ensureFtsIndex: true });
+    assert.equal(r1.ok, true);
+    assert.equal(r1.ftsIndex.failed, true);
+    let secondStarted = false;
+    const r2Promise = adapter.optimizeTable("main", { timeoutMs: 20_000, ensureFtsIndex: false }).then((r) => {
+      secondStarted = true;
+      return r;
+    });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(secondStarted, false, "second optimize must wait for timed-out FTS settlement");
+    optGate.resolve();
+    const r2 = await r2Promise;
+    assert.equal(r2.ok, true);
+    assert.equal(optEvents.indexOf("fts:settled") < optEvents.lastIndexOf("optimize"), true);
   });
 });

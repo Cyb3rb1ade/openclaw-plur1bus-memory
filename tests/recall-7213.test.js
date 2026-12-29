@@ -10,8 +10,8 @@ import { neoPreludeBudgetMs } from "../engine/recall/neo-prelude.js";
 import { createWarmRecallPath } from "../engine/recall/warm-recall-path.js";
 import { autoRecallParams } from "../engine/recall/recall-params.js";
 
-const DM = "agent:bernhardine:telegram:bernhardine:direct:1211667028";
-const OWNERS = { bernhardine: ["telegram:1211667028"] };
+const DM = "agent:bernhardine:telegram:bernhardine:direct:1210000111";
+const OWNERS = { bernhardine: ["telegram:1210000111"] };
 
 describe("7.21.3 owner direct chat for background turns", () => {
   it("counts a background turn in the owner's DM without a proved sender", () => {
@@ -20,19 +20,37 @@ describe("7.21.3 owner direct chat for background turns", () => {
 
   it("keeps the proved-sender rule for normal turns", () => {
     assert.equal(isOwnerDirectChat({ sessionKey: DM, agentId: "bernhardine", owners: OWNERS }), false);
-    assert.equal(isOwnerDirectChat({ sessionKey: DM, agentId: "bernhardine", owners: OWNERS, userPrincipal: "telegram:1211667028" }), true);
+    assert.equal(isOwnerDirectChat({ sessionKey: DM, agentId: "bernhardine", owners: OWNERS, userPrincipal: "telegram:1210000111" }), true);
   });
 
   it("never applies to other peers, groups or unknown chats", () => {
     const base = { agentId: "bernhardine", owners: OWNERS, backgroundTurn: true };
     assert.equal(isOwnerDirectChat({ ...base, sessionKey: "agent:bernhardine:telegram:bernhardine:direct:999" }), false);
-    assert.equal(isOwnerDirectChat({ ...base, sessionKey: "agent:bernhardine:telegram:bernhardine:group:-1003839640481" }), false);
+    assert.equal(isOwnerDirectChat({ ...base, sessionKey: "agent:bernhardine:telegram:bernhardine:group:-1003830000333" }), false);
     assert.equal(isOwnerDirectChat({ ...base, sessionKey: "agent:bernhardine:cron:job-1" }), false);
   });
 
   it("falls back to the single allowFrom entry of the host account", () => {
-    const hostConfig = { channels: { telegram: { accounts: { bernhardine: { allowFrom: ["1211667028"] } } } } };
+    const hostConfig = { channels: { telegram: { accounts: { bernhardine: { allowFrom: ["1210000111"] } } } } };
     assert.equal(isOwnerDirectChat({ sessionKey: DM, agentId: "bernhardine", hostConfig, backgroundTurn: true }), true);
+  });
+
+  it("N15-1-1 rejects background turns under per-channel-peer when named accounts exist without explicit owners", () => {
+    const hostConfig = {
+      channels: {
+        telegram: {
+          allowFrom: ["77"],
+          accounts: { work: { allowFrom: ["42", "77"] } },
+        },
+      },
+      bindings: [{ agentId: "main", match: { channel: "telegram", accountId: "work" } }],
+    };
+    const perChannelPeer = "agent:main:telegram:direct:77";
+    assert.equal(isOwnerDirectChat({ sessionKey: perChannelPeer, agentId: "main", hostConfig, backgroundTurn: true }), false);
+    assert.equal(isOwnerDirectChat({ sessionKey: "agent:main:telegram:default:direct:77", agentId: "main", hostConfig, backgroundTurn: true }), true);
+    assert.equal(isOwnerDirectChat({ sessionKey: perChannelPeer, agentId: "main", owners: { main: ["telegram:77"] }, hostConfig, backgroundTurn: true }), true);
+    const singleBot = { channels: { telegram: { allowFrom: ["77"] } } };
+    assert.equal(isOwnerDirectChat({ sessionKey: perChannelPeer, agentId: "main", hostConfig: singleBot, backgroundTurn: true }), true);
   });
 
   it("recognizes subagent completions, not sessions_send", () => {

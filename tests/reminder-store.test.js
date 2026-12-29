@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert";
-import { saveReminder, listDueReminders, acknowledgeReminder, cancelReminder, markReminderPending, presentReminder } from "../lib/reminder-store.js";
+import { saveReminder, listDueReminders, acknowledgeReminder, cancelReminder, presentReminder, reservePendingReminder } from "../lib/reminder-store.js";
 
 // Realistischer Mock mit where-Filterung
 describe("reminder-store", () => {
@@ -61,6 +61,8 @@ describe("reminder-store", () => {
             const nullMatch = /^(\w+) IS (NOT )?NULL$/i.exec(part);
             if (nullMatch) return (row[nullMatch[1]] == null) !== Boolean(nullMatch[2]);
 
+            const excluded = /^(\w+) NOT IN \(([^)]+)\)$/i.exec(part);
+            if (excluded) return !excluded[2].split(",").map(s => s.trim().slice(1, -1)).includes(row[excluded[1]]);
             // IN clause
             const inMatch = part.match(/(\w+)\s+IN\s+\(([^)]+)\)/i);
             if (inMatch) {
@@ -193,9 +195,9 @@ describe("reminder-store", () => {
   it("lists failed reminders once their retry attempt is due", async () => {
     const now = Date.now();
     const db = mockDb([
-      { id: "11111111-1111-1111-1111-111111111111", memoryKind: "reminder", storedBy: "agent-1", workspaceKey: "ws-1", remindAt: now - 60_000, reminderStatus: "failed", nextDispatchAttemptAt: now - 1000 },
-      { id: "22222222-2222-2222-2222-222222222222", memoryKind: "reminder", storedBy: "agent-1", workspaceKey: "ws-1", remindAt: now - 60_000, reminderStatus: "failed", nextDispatchAttemptAt: now + 60_000 },
-      { id: "33333333-3333-3333-3333-333333333333", memoryKind: "reminder", storedBy: "agent-1", workspaceKey: "ws-1", remindAt: now - 60_000, reminderStatus: "failed", nextDispatchAttemptAt: 0 },
+      { id: "11111111-1111-1111-1111-111111111111", memoryKind: "reminder", storedBy: "agent-1", workspaceKey: "ws-1", remindAt: now - 60_000, reminderStatus: "failed", dispatchedAt: -3, nextDispatchAttemptAt: now - 1000 },
+      { id: "22222222-2222-2222-2222-222222222222", memoryKind: "reminder", storedBy: "agent-1", workspaceKey: "ws-1", remindAt: now - 60_000, reminderStatus: "failed", dispatchedAt: -3, nextDispatchAttemptAt: now + 60_000 },
+      { id: "33333333-3333-3333-3333-333333333333", memoryKind: "reminder", storedBy: "agent-1", workspaceKey: "ws-1", remindAt: now - 60_000, reminderStatus: "failed", dispatchedAt: -3, nextDispatchAttemptAt: 0 },
     ]);
 
     const due = await listDueReminders(db, "agent-1", "ws-1", now);
@@ -221,6 +223,13 @@ describe("reminder-store", () => {
     assert.strictEqual(rows.length, 1);
   });
 
+  it("N47-2-6 cancelled reminders do not hide an active duplicate after twenty matches", async () => {
+    const opts = { text: "Check PR", remindAt: Date.now() + 60000, agentId: "agent-1", workspaceKey: "ws-1" };
+    const active = await saveReminder(mockDb(), opts);
+    const db = mockDb([...Array.from({ length: 20 }, (_, i) => ({ ...active, id: String(i), reminderStatus: "cancelled" })), active]);
+    assert.equal((await saveReminder(db, opts)).id, active.id);
+  });
+
   it("acknowledge sets status and timestamp", async () => {
     const db = mockDb([{ id: "11111111-1111-1111-1111-111111111111", memoryKind: "reminder", reminderStatus: "scheduled" }]);
     await acknowledgeReminder(db, "11111111-1111-1111-1111-111111111111");
@@ -237,12 +246,13 @@ describe("reminder-store", () => {
     assert.ok(rows[0].remindedAt > 0);
   });
 
-  it("mark pending sets dispatchedAt and increments count", async () => {
-    const db = mockDb([{ id: "11111111-1111-1111-1111-111111111111", memoryKind: "reminder", reminderStatus: "scheduled", dispatchCount: 0 }]);
-    await markReminderPending(db, "11111111-1111-1111-1111-111111111111");
+  it("mark pending records local ownership and increments count", async () => {
+    const row = { id: "11111111-1111-1111-1111-111111111111", memoryKind: "reminder", reminderStatus: "scheduled", dispatchCount: 0 };
+    const db = mockDb([row]);
+    await reservePendingReminder(db, row);
     const rows = await db.table.query().toArray();
     assert.strictEqual(rows[0].reminderStatus, "pending");
-    assert.ok(rows[0].dispatchedAt > 0);
+    assert.equal(rows[0].dispatchedAt, -4);
     assert.strictEqual(rows[0].dispatchCount, 1);
   });
 
@@ -253,4 +263,23 @@ describe("reminder-store", () => {
     assert.strictEqual(rows[0].reminderStatus, "cancelled");
     assert.ok(rows[0].cancelledAt > 0);
   });
+});
+
+for (const question of [true, false]) it((question ? "N50-2-1" : "N50-2-13") + " only accepts a confirmed late transition", async () => {
+  const { TimeoutError } = await import("../lib/with-timeout.js");
+  const { resolveReminderQuestion, finishTelegramDispatch } = await import("../lib/reminder-store.js");
+  const row = { id: "11111111-1111-4111-8111-111111111111", storedBy: "agent", workspaceKey: "ws",
+    sessionKey: "dm", reminderKey: "key", remindAt: 9000, count: 1, timestamp: 1000, route: "origin = 'dm'" };
+  const expected = question ? "MemoryDB.reminder.resolveQuestion" : "MemoryDB.reminder.finishTelegram";
+  const run = (rowsUpdated, name = expected) => {
+    const db = { table: { update: async () => ({ rowsUpdated }) }, _write(op, label) {
+      assert.equal(label, expected);
+      throw new TimeoutError(name, 1, op);
+    } };
+    return question ? resolveReminderQuestion(db, row, { now: 1000, remindAt: 9000 })
+      : finishTelegramDispatch(db, row, { sent: false, now: 1000 });
+  };
+  assert.equal(await run(1), question ? true : 121000);
+  for (const n of [0, 2]) assert.equal(await run(n), question ? false : 0);
+  await assert.rejects(run(1, "other"), TimeoutError);
 });

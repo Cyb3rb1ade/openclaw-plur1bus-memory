@@ -16,6 +16,7 @@ import { join } from "node:path";
 import { isMemoryOpError, memoryOpError } from "../memory-ops/errors.js";
 import { sweepStaleTmp } from "../../lib/atomic-file.js";
 import { writeTextFsync } from "../../lib/fsync-atomic.js";
+import { describeError, shortHash } from "../../lib/log-redact.js";
 
 /** The schema version this engine build writes. */
 export const STORE_SCHEMA_VERSION = "1";
@@ -57,10 +58,10 @@ export function readStoreSchemaVersion(baseDbPath, { logger } = {}) {
     if (parsed && typeof parsed.schemaVersion === "string" && /^\d+$/.test(parsed.schemaVersion)) {
       return parsed.schemaVersion;
     }
-    logger?.warn?.(`memory-lancedb-namespaced: store schema marker at ${markerPath} is not { schemaVersion: /^\\d+$/ }`);
+    logger?.warn?.(`memory-lancedb-namespaced: store schema marker at ${shortHash(markerPath)} is not { schemaVersion: /^\\d+$/ }`);
     return null;
   } catch (error) {
-    logger?.warn?.(`memory-lancedb-namespaced: store schema marker at ${markerPath} is unreadable (${error?.message || error})`);
+    logger?.warn?.(`memory-lancedb-namespaced: store schema marker at ${shortHash(markerPath)} is unreadable (${describeError(error)})`);
     return null;
   }
 }
@@ -103,7 +104,7 @@ export function createStoreMigrator({ baseDbPath, logger, engineVersion, clock =
       return await run();
     } catch (error) {
       if (isMemoryOpError(error)) throw error;
-      logger?.warn?.(`admin.migrate: ${label} failed: ${error?.code || ""} ${error?.message || error}`);
+      logger?.warn?.(`admin.migrate: ${label} failed: ${describeError(error)}`);
       throw memoryOpError("storage", "store migration failed");
     }
   }

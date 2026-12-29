@@ -12,6 +12,7 @@
  * `logger.warn` only.
  */
 import { raceAbort } from "../../lib/abort.js";
+import { describeError } from "../../lib/log-redact.js";
 
 /** Fixed probe query and documents; ruling E4-R1: both real reranker
  * providers return `relevance_score`, passed through unmapped by
@@ -49,7 +50,7 @@ export function createRerankerProbe({ getReranker, logger, clock = Date.now }) {
       try {
         hits = await reranker.rerank(RERANK_PROBE_QUERY, PROBE_DOCUMENTS, 1);
       } catch (error) {
-        logger.warn(`reranker.probe: provider failed: ${error?.message ?? error}`);
+        logger.warn(`reranker.probe: provider failed: ${describeError(error)}`);
         return failed("provider-failed");
       }
       if (!Array.isArray(hits) || hits.length === 0) return failed("invalid-result");

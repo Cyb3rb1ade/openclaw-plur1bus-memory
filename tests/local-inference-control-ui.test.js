@@ -109,8 +109,8 @@ test("actions build strictly typed requests; malformed numbers and missing field
 
 test("controller answers map to result codes with a server text and a German-only SPA text", async () => {
   const answer = async (reply) => admin("instance.probe", { id: "gpu1" }, { instanceAdminAction: async () => reply, audit: () => true, logger: {} });
-  const successes = ["added", "updated", "removed", "acknowledge_egress", "revoke_egress", "profile_added", "profile_removed", "use_set", "probed", "install_started",
-    "install_cancelled", "install_unchanged", "uninstalled", "started", "stopped", "restart_started", "restart_unchanged", "local_set"];
+  const successes = ["added", "updated", "removed", "removed_audit_failed", "acknowledge_egress", "revoke_egress", "profile_added", "profile_removed", "use_set", "probed", "install_started",
+    "install_cancelled", "install_unchanged", "uninstalled", "uninstalled_audit_failed", "started", "stopped", "restart_started", "restart_unchanged", "local_set"];
   for (const code of successes) assert.deepEqual(await answer({ ok: true, code }), { ok: true, code: `instance_${code}` }, code);
   const failures = {
     "invalid-url": "instance_value_refused", scheme: "instance_value_refused", credentials: "instance_value_refused", "forbidden-address": "instance_value_refused",
@@ -512,4 +512,34 @@ test("SSR: the card shows the image description row only with the configured key
   assert.doesNotMatch(without, /gesperrt, kommt später/);
   const withKey = await render({ decision: "gpu", embeddingTarget: "off", mediaEmbedding: "gpu", imageDescription: "local" });
   assert.match(withKey, /Bildbeschreibung/);
+});
+
+test("status, SSR and the bilingual app show media and vision slots with their selected purposes", async () => {
+  const reply = { ...SNAPSHOT, slots: { ...SNAPSHOT.slots,
+    media: { model: "embeddinggemma2", run: true, files: { state: "ready" }, process: { state: "running" } },
+    vision: { model: "gemma4", run: true, files: { state: "ready" }, process: { state: "failed" } },
+  }, instance: { ...SNAPSHOT.instance, uses: { mediaEmbedding: "local", imageDescription: "local" },
+    chosen: { "mediaEmbedding:mediaEmbeddings:image:fp": "local:media", "mediaEmbedding:mediaEmbeddings:audio:fp": "gpu1", "imageDescription:vision": "local:vision" } } };
+  const view = describeInstance(reply);
+  assert.equal(view.chosen.mediaEmbedding, "local:media, gpu1");
+  assert.equal(view.chosen.imageDescription, "local:vision");
+  assert.match(renderInstanceLine(reply, "de"), /→ local:media, GPU-Host.*→ local:vision.*Medien läuft, Bildbeschreibung ausgefallen/);
+  assert.match(renderInstanceLine(reply, "en"), /Media running, Vision failed/);
+  const projection = buildControlPlaneProjection({ config: {}, localInference: view });
+  const handler = createControlUiHttpHandler({ getProjection: async () => projection, write: null });
+  let html;
+  await handler({ method: "GET", headers: { host: "localhost" } }, { setHeader() {}, end(body) { html = body; } });
+  assert.match(html, /Medien<\/th><td>embeddinggemma2/);
+  assert.match(html, /Bildbeschreibung<\/th><td>gemma4/);
+  for (const lang of ["de", "en"]) {
+    const { container, handle } = await mountCard({ lang, reply });
+    try {
+      const media = container.querySelector('[data-instance-slot="media"]');
+      const vision = container.querySelector('[data-instance-slot="vision"]');
+      assert.match(media.textContent, lang === "de" ? /Medien-Platz/ : /Media slot/);
+      assert.match(vision.textContent, lang === "de" ? /Platz für Bildbeschreibung/ : /Vision slot/);
+      assert.match(vision.textContent, /gemma4/);
+      assert.equal(media.querySelectorAll("button").length, 0);
+    } finally { handle.dispose(); }
+  }
 });

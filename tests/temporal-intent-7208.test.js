@@ -21,6 +21,9 @@ import { createRecallDecisionTrace } from "../lib/recall-decision-trace.js";
 import { mergeNamespaceRecallResults, runRecallPipeline } from "../lib/recall-pipeline.js";
 import { runMergedNamespaceRecall } from "../engine/recall/namespace-recall.js";
 
+// The expected windows are UTC days, whatever zone the machine is in.
+process.env.TZ = "UTC";
+
 const DAY = 86_400_000;
 const HOUR = 3_600_000;
 const NOW = Date.parse("2026-11-24T12:00:00Z"); // Dienstag
@@ -770,8 +773,8 @@ describe("Namensräume: das Sicherheitsnetz 7.12.41 gilt für die Vereinigung", 
   });
 
   it("runMergedNamespaceRecall: Gesprächszeit-Frage liefert keine alten Treffer aus anderen Namensräumen", async () => {
-    // runMergedNamespaceRecall nimmt die Systemzeit als now.
-    const today = Date.parse(new Date().toISOString().slice(0, 10) + "T00:00:00Z");
+    // runMergedNamespaceRecall nimmt die Systemzeit als now. „Gestern“ zählt in der Zeitzone des Systems, nur legacy in UTC.
+    const yesterday = (legacy) => (legacy ? new Date().setUTCHours(0, 0, 0, 0) : new Date().setHours(0, 0, 0, 0)) - DAY + 10 * HOUR;
     const uuid = (n) => `${String(n).repeat(8)}-${String(n).repeat(4)}-4${String(n).repeat(3)}-8${String(n).repeat(3)}-${String(n).repeat(12)}`;
     const words = { 1: "auto werkstatt reifen wechsel", 2: "garten blumen erde beet", 3: "urlaub strand sonne meer" };
     const nsRow = (n, distance, createdAt) => ({
@@ -779,13 +782,13 @@ describe("Namensräume: das Sicherheitsnetz 7.12.41 gilt für die Vereinigung", 
       scope: "agent-private", agentId: "agent-a", storedBy: "agent-a",
     });
     const table = (rows) => ({ vectorSearch: () => ({ where() { return this; }, limit: () => ({ toArray: async () => rows }) }) });
-    const readDbs = [
-      { namespace: "private", sourceKind: "private", db: { table: table([nsRow(1, 0.2, today - DAY + 10 * HOUR), nsRow(2, 0.1, Date.parse("2026-03-01T10:00:00Z"))]) } },
+    const readDbs = (legacy) => [
+      { namespace: "private", sourceKind: "private", db: { table: table([nsRow(1, 0.2, yesterday(legacy)), nsRow(2, 0.1, Date.parse("2026-03-01T10:00:00Z"))]) } },
       { namespace: "legacy", sourceKind: "legacy", optional: true, db: { table: table([nsRow(3, 0.05, Date.parse("2026-02-01T10:00:00Z"))]) } },
     ];
     const run = async (extra = {}) => {
       const { lines, logger } = capturingLogger();
-      const merged = await runMergedNamespaceRecall(readDbs, {
+      const merged = await runMergedNamespaceRecall(readDbs(extra.temporalFilterMode === "legacy"), {
         query: "Was hab ich dir gestern über das Auto erzählt?", agentId: "agent-a", embeddings, topN: 10, budget: 10,
         canonicalEnabled: false, associativeEnabled: false, logger, adaptiveBudget: { enabled: false }, ...extra,
       }, null, null);
@@ -820,6 +823,6 @@ describe("7.20.8: Klassifikator robust gegen Extremeingaben", () => {
 
   it("die Pipeline fängt einen Fehler des Klassifikators ab", () => {
     const source = readFileSync(new URL("../lib/recall-pipeline.js", import.meta.url), "utf8");
-    assert.match(source, /try \{\s*intent = classifyTemporalQuery\(query, now\);\s*\} catch \(e\) \{\s*\/\/[^\n]*\n\s*logger\?\.warn\?\.\(/);
+    assert.match(source, /try \{\s*intent = classifyTemporalQuery\(query, now, \{[^}]*\}\);\s*\} catch \(e\) \{\s*\/\/[^\n]*\n\s*logger\?\.warn\?\.\(/);
   });
 });

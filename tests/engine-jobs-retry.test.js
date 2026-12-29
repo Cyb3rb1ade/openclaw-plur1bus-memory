@@ -217,6 +217,12 @@ describe("remJobOutcome", () => {
     assert.equal(remJobOutcome([report("k1", "a dream")], { narrativeExpected: true, dryRun: false }).outcome, "completed");
     assert.equal(remJobOutcome([report("k1", null)], { narrativeExpected: false, dryRun: false }).outcome, "completed");
   });
+  it("an unreachable model is incomplete, with or without a narrative", () => {
+    const unreachable = { result: { report: { runKey: "k1", patternsFound: 2, modelUnreachable: true }, trends: [] }, scope: "agent" };
+    for (const narrativeExpected of [true, false]) {
+      assert.deepEqual(remJobOutcome([unreachable], { narrativeExpected, dryRun: false }), { outcome: "incomplete", reason: "model_unreachable", pendingKeys: ["k1"] });
+    }
+  });
   it("all partitions skipped is skipped with the first reason", () => {
     const skipped = (reason) => ({ result: { skipped: true, reason }, scope: "agent" });
     assert.deepEqual(remJobOutcome([skipped("too_few_memories"), skipped("lock_held")], { narrativeExpected: true, dryRun: false }), { outcome: "skipped", reason: "too_few_memories", pendingKeys: [] });
@@ -226,16 +232,17 @@ describe("remJobOutcome", () => {
 describe("ledgerBackedCompletion", () => {
   it("keeps the ACL binding and routes completion through the job context", async () => {
     const calls = [];
-    const store = Object.freeze({ aclBindings: { scope: "agent" }, hasCompletedRun: () => true, markRunCompleted: (k) => calls.push(["store", k]), readPatterns: () => [] });
+    const store = Object.freeze({ aclBindings: { scope: "agent" }, hasCompletedRun: (k) => k === "died", markRunCompleted: (k) => calls.push(["store", k]), readPatterns: () => [] });
     const seen = [];
     const ctx = { hasCompletedKey: (k) => k === "done", isAbandonedKey: (k) => k === "gone", noteAbandonedKey: (k) => seen.push(["abandoned", k]), markCompletedKey: (k) => seen.push(["completed", k]) };
     const wrapped = ledgerBackedCompletion(store, ctx);
     assert.equal(wrapped.aclBindings, store.aclBindings);
-    assert.equal(await wrapped.hasCompletedRun("new"), false, "run-state.json is no longer consulted");
+    assert.equal(await wrapped.hasCompletedRun("new"), false);
     assert.equal(await wrapped.hasCompletedRun("done"), true);
     assert.equal(await wrapped.hasCompletedRun("gone"), true);
+    assert.equal(await wrapped.hasCompletedRun("died"), true, "a job that died before its ledger row left the completion in run-state.json");
     await wrapped.markRunCompleted("k2", {});
-    assert.deepEqual(seen, [["abandoned", "gone"], ["completed", "k2"]]);
+    assert.deepEqual(seen, [["abandoned", "gone"], ["completed", "died"], ["completed", "k2"]]);
     assert.deepEqual(calls, [["store", "k2"]], "run-state.json keeps being written for rollback");
   });
 });

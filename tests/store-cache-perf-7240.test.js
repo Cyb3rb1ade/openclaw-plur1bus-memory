@@ -29,7 +29,7 @@ function tempDir(prefix = "plur1bus-7240-") {
 }
 
 describe("Track 2 v7.24.0 — LLM router cache, client cache, and transient SQLite backoff", () => {
-  it("caches native OPENCLAW_DEFAULT and OPENCLAW_OVERRIDE results and partitions keys cleanly", async () => {
+  it("bypasses the result cache for host-resolved native default and override calls", async () => {
     const cache = createLlmResultCache({ enabled: true, persist: false });
     let upstreamCalls = 0;
     const runtimeLlm = {
@@ -57,15 +57,15 @@ describe("Track 2 v7.24.0 — LLM router cache, client cache, and transient SQLi
     const r1 = await completeFeatureLlm(messages, defaultRoute, { agentId: "agent-a", purpose: ctx.purpose, resultCacheContext: ctx });
     const r2 = await completeFeatureLlm(messages, defaultRoute, { agentId: "agent-a", purpose: ctx.purpose, resultCacheContext: ctx });
     assert.equal(r1.status, "ok");
-    assert.equal(r2.text, r1.text);
-    assert.equal(upstreamCalls, 1, "identical native default call must hit cache");
+    assert.notEqual(r2.text, r1.text);
+    assert.equal(upstreamCalls, 2, "the native model may change between calls");
 
     // Different route kind / model must NOT collide with default route
     const r3 = await completeFeatureLlm(messages, overrideRoute, { agentId: "agent-a", purpose: ctx.purpose, resultCacheContext: ctx });
     const r4 = await completeFeatureLlm(messages, overrideRoute, { agentId: "agent-a", purpose: ctx.purpose, resultCacheContext: ctx });
     assert.equal(r3.route, LLM_ROUTE_KINDS.OPENCLAW_OVERRIDE);
-    assert.equal(r4.text, r3.text);
-    assert.equal(upstreamCalls, 2);
+    assert.notEqual(r4.text, r3.text);
+    assert.equal(upstreamCalls, 4);
 
     // Different scopeId must NOT collide
     const r5 = await completeFeatureLlm(messages, defaultRoute, {
@@ -73,7 +73,7 @@ describe("Track 2 v7.24.0 — LLM router cache, client cache, and transient SQLi
       purpose: ctx.purpose,
       resultCacheContext: { scopeId: "agent-b", purpose: ctx.purpose },
     });
-    assert.equal(upstreamCalls, 3);
+    assert.equal(upstreamCalls, 5);
     assert.notEqual(r5.text, r1.text);
 
     // Different reasoning flag must NOT collide
@@ -83,12 +83,12 @@ describe("Track 2 v7.24.0 — LLM router cache, client cache, and transient SQLi
       disableThinking: false,
       resultCacheContext: ctx,
     });
-    assert.equal(upstreamCalls, 4);
+    assert.equal(upstreamCalls, 6);
     assert.notEqual(r6.text, r3.text);
 
     // Missing resultCacheContext.purpose bypasses cache
     await completeFeatureLlm(messages, defaultRoute, { agentId: "agent-a", purpose: ctx.purpose });
-    assert.equal(upstreamCalls, 5);
+    assert.equal(upstreamCalls, 7);
     await cache.close();
   });
 

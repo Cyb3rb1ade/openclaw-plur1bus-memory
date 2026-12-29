@@ -68,3 +68,9 @@ test("CLI: prints one JSON line to stdout, reads the key only from the named var
   assert.equal(usage.code, 1);
   assert.match(usage.err, /usage:/);
 });
+
+test("N56-A-19 a name every object has is no option", async () => {
+  const { code, err } = await run(["constructor", "x", "--base-url", "http://127.0.0.1:1", "--profile-file", "/missing"]);
+  assert.equal(code, 1);
+  assert.match(err, /unknown or incomplete argument: constructor/);
+});

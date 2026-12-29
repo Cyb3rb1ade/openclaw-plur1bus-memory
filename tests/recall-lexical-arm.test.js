@@ -204,6 +204,21 @@ describe("resolveLexicalIndex", () => {
     assert.match(log.lines.warn[0], /no full-text index/);
   });
 
+  it("N58-E-7 asks again on the next recall after a failed lookup", async () => {
+    const log = quietLogger();
+    const table = makeTable({ vectorRows: [] });
+    const list = table.listIndices;
+    table.listIndices = async () => { throw new Error("busy"); };
+    assert.equal((await resolveLexicalIndex(table, { logger: log })).reason, "index-lookup-failed");
+    table.listIndices = list;
+    assert.deepEqual(await resolveLexicalIndex(table, { logger: log }), { ok: true, name: "text_idx" });
+  });
+
+  it("N58-E-7 a question in decomposed Unicode finds the same terms", () => {
+    const query = "Wärmepumpenverträge für Köln";
+    assert.deepEqual(buildLexicalQuery(query.normalize("NFD"), { germanVariants: true }), buildLexicalQuery(query, { germanVariants: true }));
+  });
+
   it("a failing lookup or a table without listIndices fails open", async () => {
     assert.equal((await resolveLexicalIndex(makeTable({ vectorRows: [], listError: new Error("io") }))).ok, false);
     assert.equal((await resolveLexicalIndex({ query() {} })).reason, "no-list-indices");

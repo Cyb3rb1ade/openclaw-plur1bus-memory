@@ -24,7 +24,9 @@ import {
   contentFingerprint,
   findBlockingTombstoneForCapture,
   quarantineFileForRegistry,
+  readRemovals,
   readTombstoneRegistry,
+  recordRemoval,
   tombstoneRegistryDir,
 } from "../lib/tombstone.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
@@ -90,6 +92,24 @@ describe("B1 torn write — Toleranz genau für den abgebrochenen Append", () =>
 
     // Und die Erfassung eines UNBETEILIGTEN Inhalts ist wieder frei.
     assert.equal(findBlockingTombstoneForCapture(base, { agentId: AGENT, text: "etwas anderes" }), null);
+  });
+
+  it("N56-A-8 hängt nach einem vollständigen Eintrag ohne Zeilenende auf einer neuen Zeile an", (t) => {
+    const base = tempBase(t);
+    const id = n => `aaaaaaaa-bbbb-cccc-dddd-${String(n).padStart(12, "0")}`;
+    writeRegistry(base, validLine("eins", { memoryId: id(1) }));
+    appendTombstoneToRegistry(base, AGENT, JSON.parse(validLine("zwei", { memoryId: id(2) })));
+    const registry = readTombstoneRegistry(base, AGENT);
+    assert.equal(registry.corruptLines, 0);
+    assert.deepEqual(registry.tombstones.map(entry => entry.memoryId), [id(1), id(2)]);
+
+    recordRemoval(base, AGENT, { memoryId: id(3), source: "test" });
+    const removals = join(tombstoneRegistryDir(base), `${AGENT}.removals.log`);
+    writeFileSync(removals, readFileSync(removals, "utf8").trimEnd());
+    recordRemoval(base, AGENT, { memoryId: id(4), source: "test" });
+    const read = readRemovals(base, AGENT);
+    assert.equal(read.corruptLines, 0);
+    assert.deepEqual(read.removals.map(entry => entry.memoryId), [id(3), id(4)]);
   });
 
   it("blockiert eine beschädigte Zeile in der Mitte", (t) => {

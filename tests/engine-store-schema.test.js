@@ -117,7 +117,7 @@ describe("store schema marker (engine wiring)", () => {
   // mode bits and Windows ignores chmod, so those runners skip this one; the
   // clock-injection test above covers the guarded-step mapping everywhere.
   const canFail = process.platform !== "win32" && !(typeof process.getuid === "function" && process.getuid() === 0);
-  it("engine.admin.migrate answers storage with the fixed message and status keeps the old version", { skip: !canFail }, async () => {
+  it("engine.admin.migrate answers storage with the fixed message and status keeps the old version", { skip: canFail ? false : "root and Windows ignore a read-only folder" }, async () => {
     const baseDbPath = join(makeTempDir("ess-engine-rofail-"), "lancedb-namespaced");
     mkdirSync(baseDbPath, { recursive: true });
     writeFileSync(join(baseDbPath, "some-legacy-file.txt"), "pretend this is an old store");

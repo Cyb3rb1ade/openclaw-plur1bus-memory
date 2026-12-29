@@ -38,6 +38,10 @@ function confirmedPolicy(baseDbPath, memoryCtx) {
   }).mutationPolicy;
 }
 
+async function* scan() {
+  yield rows();
+}
+
 function rows() {
   return [
     {
@@ -49,7 +53,7 @@ function rows() {
     },
     {
       id: "b",
-      vector: [0.9, 0.1],
+      vector: [0.9, 0.44],
       text: "workspace",
       scope: "workspace",
       agentId: "agent-b",
@@ -66,15 +70,14 @@ function rows() {
 }
 
 describe("B14 bound Semantic Discovery", () => {
-  it("prepare is in-memory only and ACL-filters both sources and ANN neighbors", async () => {
+  it("prepare is in-memory only and ACL-filters both sources and neighbors", async () => {
     const vaultPath = makeTempDir("b14-semantic-prepare-");
     const store = new Map();
     const result = await prepareSemanticDiscovery({
       rawConfig: { vaultPath, graphLinks: { semanticDiscovery: { threshold: 0.5 } } },
       memoryCtx: ctx(),
-      records: rows(),
+      scan,
       confirmationStore: store,
-      searchSimilar: async () => rows().map((entry) => ({ entry })),
     });
 
     assert.equal(result.ok, true);
@@ -96,9 +99,8 @@ describe("B14 bound Semantic Discovery", () => {
     const prepared = await prepareSemanticDiscovery({
       rawConfig,
       memoryCtx,
-      records: rows(),
+      scan,
       confirmationStore: store,
-      searchSimilar: async () => rows().map((entry) => ({ entry })),
     });
     let writes = 0;
     const writeIndex = async () => {
@@ -117,6 +119,7 @@ describe("B14 bound Semantic Discovery", () => {
         callbackData: prepared.callbackData,
         confirmationStore: store,
         policy,
+        scan,
         writeIndex,
         ...invalid,
       });
@@ -130,6 +133,7 @@ describe("B14 bound Semantic Discovery", () => {
       memoryCtx,
       rawConfig,
       policy,
+      scan,
       writeIndex,
     });
     assert.equal(confirmed.ok, true);
@@ -141,6 +145,7 @@ describe("B14 bound Semantic Discovery", () => {
       memoryCtx,
       rawConfig,
       policy,
+      scan,
       writeIndex,
     });
     assert.equal(replay.ok, false);

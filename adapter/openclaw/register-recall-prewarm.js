@@ -15,6 +15,7 @@
  * agents of `obsidianBridge.workspaces`).
  */
 
+import { configAgentId } from "../../lib/featureModels.js";
 import { describeError } from "../../lib/log-redact.js";
 
 /** Default wait after gateway_start, so the warm-up does not compete with the host's own start. */
@@ -48,8 +49,10 @@ export function recallPrewarmAgents(cfg) {
     }
   }
   const out = [];
-  for (const id of candidates) {
-    if (typeof id !== "string" || !AGENT_ID_RE.test(id) || out.includes(id)) continue;
+  for (const name of candidates) {
+    if (typeof name !== "string" || !AGENT_ID_RE.test(name)) continue;
+    const id = configAgentId(name);
+    if (out.includes(id)) continue;
     out.push(id);
     if (out.length >= RECALL_PREWARM_MAX_AGENTS) break;
   }

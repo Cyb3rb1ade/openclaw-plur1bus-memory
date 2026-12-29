@@ -385,7 +385,7 @@ test("native default dispatch omits model and direct-only options", async () => 
     resultCacheContext: { scopeId: "agent-a", purpose: "capture-summary" },
   }, timer);
 
-  assert.equal(receivedParams.messages, messages);
+  assert.deepEqual(receivedParams.messages, messages);
   // agentId stays out of the host call — see the dedicated regression test at
   // the end of this file.
   assert.equal(Object.hasOwn(receivedParams, "agentId"), false);
@@ -400,10 +400,7 @@ test("native default dispatch omits model and direct-only options", async () => 
   assert.equal(Object.hasOwn(receivedParams, "jsonMode"), false);
   assert.equal(Object.hasOwn(receivedParams, "disableThinking"), false);
   assert.equal(Object.hasOwn(receivedParams, "resultCache"), false);
-  assert.equal(resultCache.calls, 1);
-  assert.equal(resultCache.lastRequest.scopeId, "agent-a");
-  assert.equal(resultCache.lastRequest.purpose, "capture-summary");
-  assert.equal(resultCache.lastRequest.endpoint, `openclaw-native:${LLM_ROUTE_KINDS.OPENCLAW_DEFAULT}`);
+  assert.equal(resultCache.calls, 0, "native calls have no stable credential or resolved model for caching");
   assert.deepEqual(result, {
     status: "ok",
     text: "host answer",
@@ -1267,4 +1264,15 @@ test("a cold host does not cut a long knowledge update off after 180 seconds", a
   });
   const result = await completeFeatureLlm([], route, { agentId: "cold-knowledge", timeoutMs: 900_000 });
   assert.equal(result.status, "ok");
+});
+
+test("N62-C-4: the native host call gets messages without half surrogate pairs, valid ones unchanged", async () => {
+  const requests = [];
+  const runtimeLlm = { async complete(params) { requests.push(params); return { text: "ok" }; } };
+  const route = resolveFeatureLlmRoute({ enabled: true }, { runtimeLlm, feature: "afterthought" });
+  const cut = "Termin \u{1F4C5}".slice(0, -1);
+  const messages = [{ role: "system", content: cut }, { role: "user", content: cut }, { role: "user", content: "Regeln \u{1F4C5}" }];
+  assert.equal((await completeFeatureLlm(messages, route)).text, "ok");
+  assert.deepEqual(requests[0].messages.map((message) => message.content), ["Termin \uFFFD", "Termin \uFFFD", "Regeln \u{1F4C5}"]);
+  assert.equal(messages[0].content, cut, "the caller's messages stay as they are");
 });

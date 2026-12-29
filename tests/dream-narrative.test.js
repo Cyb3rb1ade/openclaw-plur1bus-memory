@@ -24,6 +24,7 @@ import {
   DREAM_MEMORY_CLASS,
   DREAM_HALF_LIFE_DAYS,
 } from "../lib/dreaming/dream-narrative.js";
+import { lightDream } from "../lib/dreaming/light-dream.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
 
 const MOOD_FEAR = {
@@ -79,6 +80,29 @@ describe("buildDreamPrompt", () => {
 });
 
 describe("loadSoulSketch", () => {
+  it("liest SOUL.md, wie der Host sie anlegt, vor einer alten SOUL.MD", () => {
+    const dir = makeTempDir("dream-test-");
+    writeFileSync(join(dir, "SOUL.MD"), "Ich bin die alte Fassung mit genug Text.");
+    writeFileSync(join(dir, "SOUL.md"), "Ich bin Nova, trocken und neugierig.");
+    assert.strictEqual(loadSoulSketch(dir), "Ich bin Nova, trocken und neugierig.");
+  });
+
+  it("der Leichtschlaf träumt mit eigener Skizze und ohne fremde Stimmung", async () => {
+    const dir = makeTempDir("dream-test-");
+    writeFileSync(join(dir, "SOUL.md"), "Ich bin Nova, trocken und neugierig.");
+    writeFileSync(join(dir, ".emotional-state.json"), JSON.stringify({ label: "angespannt", dominant: "anger", intensity: "hoch", agentId: "a" }));
+    const prompts = [];
+    await lightDream({
+      turns: [1, 2, 3].map(i => ({ id: `t${i}`, role: "user", content: `Der Umzug braucht Schritt ${i}.`, agentId: "b" })),
+      insightLlmCfg: {}, narrativeLlmCfg: {}, narrativeCfg: { enabled: true }, workspaceDir: dir,
+      callLlm: async (messages) => { prompts.push(JSON.stringify(messages)); return "[]"; },
+      logger: { info() {}, warn() {}, debug() {} },
+    });
+    const narrative = prompts.find(prompt => prompt.includes("Nova"));
+    assert.ok(narrative, "die Skizze fehlt im Traum");
+    assert.doesNotMatch(narrative, /angespannt/);
+  });
+
   it("liefert null bei fehlender Datei oder fehlendem workspaceDir (fail-open)", () => {
     assert.strictEqual(loadSoulSketch(join(tmpdir(), "nicht-existent-xyz")), null);
     assert.strictEqual(loadSoulSketch(null), null);
@@ -217,6 +241,16 @@ describe("loadMoodSnapshot", () => {
     assert.deepStrictEqual(mood.nuances, ["loneliness", "nostalgia"]);
     // max diff = 0.5 → intensityValue = clamp01(0.5 * 2) = 1.0
     assert.strictEqual(mood.intensityValue, 1.0);
+  });
+
+  it("nimmt im geteilten Workspace nicht die Stimmung eines anderen Agenten", () => {
+    const dir = makeTempDir("dream-test-");
+    const file = join(dir, ".emotional-state.json");
+    writeFileSync(file, JSON.stringify({ label: "angespannt", dominant: "anger", intensity: "hoch", agentId: "a" }));
+    assert.strictEqual(loadMoodSnapshot(dir, "b"), null);
+    assert.strictEqual(loadMoodSnapshot(dir, "a").label, "angespannt");
+    writeFileSync(file, JSON.stringify({ label: "angespannt", dominant: "anger", intensity: "hoch" }));
+    assert.strictEqual(loadMoodSnapshot(dir, "b").label, "angespannt", "alte Dateien ohne agentId gelten weiter");
   });
 });
 

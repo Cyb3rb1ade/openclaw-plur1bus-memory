@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import * as decider from "../lib/reminder-decider.js";
+import { refusedSends, unclearSends } from "./helpers/telegram-send-errors.js";
 
 test("unsure decisions distinguish missing time, an ambiguous request and an own plan", async () => {
   for (const [asks, plan, day, expected, hasTime] of [
@@ -99,7 +100,7 @@ test("the private answer book ranks same-owner examples and mutes only consecuti
 const start = Date.parse("2026-03-28T22:30:00Z");
 const session = "agent:main:telegram:fixture-bot:direct:42";
 
-async function telegramFixture(t, settings = {}) {
+async function telegramFixture(t, settings = {}, extraConfig = {}) {
   const { buildReminderQuestionPayload, registerReminderQuestions } = await import("../adapter/openclaw/register-reminder-questions.js");
   const { reminderTelegramTarget } = await import("../adapter/openclaw/register-reminder-delivery.js");
   const { channelIdentityUserPrincipal } = await import("../lib/memory-request-context.js");
@@ -112,10 +113,12 @@ async function telegramFixture(t, settings = {}) {
   const updates = [];
   const notified = [];
   const warnings = [];
-  const config = { bindings: [{ agentId: "main", match: { channel: "telegram", accountId: "fixture-bot" } }] };
+  const config = { bindings: [{ agentId: "main", match: { channel: "telegram", accountId: "fixture-bot" } }], ...extraConfig };
   let now = start;
   let handler, legacyHandler;
-  let failure = false;
+  let failure = null;
+  let adapterFails = false;
+  let sendReceipt;
   let reads = 0;
   let workspacesAllowed = true;
   const db = {
@@ -158,10 +161,12 @@ async function telegramFixture(t, settings = {}) {
       },
       runtime: { channel: { outbound: { loadAdapter: async channel => {
         assert.equal(channel, "telegram");
+        if (adapterFails) throw new Error("fictional adapter error");
         return { sendPayload: async args => {
           assert.ok([...rows.values()].some(row => row.reminderStatus === "pending_confirmation"));
           sent.push(args);
-          if (failure) throw new Error("fictional send error");
+          if (failure) throw failure;
+          return sendReceipt;
         } };
       } } } },
     },
@@ -209,7 +214,9 @@ async function telegramFixture(t, settings = {}) {
     tapLegacy: (row, action, changes) => tap(row, action, changes, legacyHandler),
     reads: () => reads,
     clockTo: at => { now = at; },
-    rejectSends: () => { failure = true; },
+    rejectSends: (error = new Error("fictional send error")) => { failure = error; },
+    failAdapter: () => { adapterFails = true; },
+    setSendReceipt: receipt => { sendReceipt = receipt; },
     denyWorkspace: () => { workspacesAllowed = false; },
     answers: (owner = ownerUserId) => readReminderAnswers(dir, "main", owner, now),
   };
@@ -312,7 +319,7 @@ test("the rolling quota survives concurrent captures and failed sends close imme
   f.rows.set("older", f.seed({ createdAt: start - 86_400_000, reminderStatus: "cancelled" }));
   f.rows.set("future", f.seed({ createdAt: start + 1, reminderStatus: "cancelled" }));
   f.rows.set("other", f.seed({ sessionKey: session.replace(/42$/, "43"), reminderStatus: "cancelled" }));
-  f.rejectSends();
+  f.setSendReceipt({ ok: false });
   await Promise.all(Array.from({ length: 8 }, () => f.capture(f.seed())));
   assert.equal(f.sent.length, 5);
   assert.equal(f.updates.length, 5);
@@ -330,4 +337,82 @@ test("ask and learning can be disabled independently", async t => {
   await noLearning.tap(row, "no");
   assert.equal(row.reminderStatus, "cancelled");
   assert.equal((await noLearning.answers()).length, 0);
+});
+
+test("N15-1-4 reminder questions skip saving and sending when Telegram private inline buttons are disabled", async t => {
+  for (const telegram of [
+    { capabilities: { inlineButtons: "off" } },
+    { capabilities: { inlineButtons: "group" } },
+    { capabilities: { inlineButtons: "off" }, accounts: { "fixture-bot": { capabilities: [] } } },
+  ]) {
+    const f = await telegramFixture(t, {}, { channels: { telegram } });
+    await f.capture(f.seed());
+    assert.equal(f.rows.size, 0);
+    assert.equal(f.sent.length, 0);
+  }
+});
+
+test("N23-1-2 and N23-1-4: reminder questions support :direct-topic: sessionKeys, normalize ctx.accountId, and require isGroup===false", async t => {
+  const f = await telegramFixture(t);
+  const topicRow = await f.capture(f.seed({ sessionKey: `${session}:direct-topic:7` }));
+  assert.equal(f.sent.length, 1);
+  assert.deepEqual([f.sent[0].accountId, f.sent[0].to], ["fixture-bot", "42"]);
+
+  // isGroup !== false (undefined) must be refused
+  const refused = await f.tap(topicRow, "yes", { isGroup: undefined });
+  assert.deepEqual(refused, { result: { handled: true }, edits: [] });
+  assert.equal(topicRow.reminderStatus, "pending_confirmation");
+
+  // Unnormalized accountId ("Fixture Bot") normalizes to "fixture-bot" and succeeds
+  const accepted = await f.tap(topicRow, "yes", { accountId: "  Fixture Bot  " });
+  assert.equal(accepted.edits.length, 1);
+  assert.match(accepted.edits[0].text, /^✅ Erinnerung gesetzt/);
+  assert.equal(topicRow.reminderStatus, "scheduled");
+});
+
+test("N26-1-1 reminder question closes pending row when Telegram sendPayload returns not_sent or ok:false", async t => {
+  for (const receipt of [{ outcome: "not_sent" }, { ok: false }, false]) {
+    const f = await telegramFixture(t);
+    f.setSendReceipt(receipt);
+    const row = await f.capture(f.seed());
+    assert.equal(f.sent.length, 1, JSON.stringify(receipt));
+    assert.equal(row.reminderStatus, "cancelled", JSON.stringify(receipt));
+    assert.ok(f.warnings.includes("plur1bus-reminder: code=question_send_failed"), JSON.stringify(receipt));
+  }
+});
+
+test("N65-F-11 a question whose delivery is not known stays open, is sent and counted once, and can be answered", async t => {
+  for (const [name, fail] of [["exception", f => f.rejectSends()], ["receipt", f => f.setSendReceipt({ outcome: "unknown", messageId: "5" })]]) {
+    const f = await telegramFixture(t, { ask: { maxPerDay: 2 } });
+    fail(f);
+    const [yes, late, over] = [await f.capture(f.seed()), await f.capture(f.seed()), await f.capture(f.seed())];
+    assert.deepEqual([yes, late].map(row => row.reminderStatus), ["pending_confirmation", "pending_confirmation"], name);
+    assert.deepEqual([f.sent.length, f.rows.size, f.rows.has(over.id)], [2, 2, false], "each question takes one place of the day");
+    assert.deepEqual(f.warnings, Array(2).fill("plur1bus-reminder: code=question_outcome_unknown"));
+    assert.match((await f.tap(yes, "yes")).edits[0].text, /^✅ Erinnerung gesetzt/);
+    assert.deepEqual([yes.reminderStatus, f.notified.length], ["scheduled", 1]);
+    f.clockTo(start + 13 * 3_600_000);
+    assert.equal((await f.tap(late, "yes")).edits[0].text, "⚠️ Nicht mehr offen");
+    assert.equal(f.sent.length, 2);
+  }
+});
+
+test("N65-F-11 a question that never reached the transport is closed", async t => {
+  const f = await telegramFixture(t);
+  f.failAdapter();
+  const row = await f.capture(f.seed());
+  assert.deepEqual([f.sent.length, row.reminderStatus], [0, "cancelled"]);
+  assert.deepEqual(f.warnings, ["plur1bus-reminder: code=question_send_failed"]);
+});
+
+test("R-13-0 a question Telegram refused is closed, one that may have arrived stays open", async t => {
+  for (const [errors, status, code] of [
+    [refusedSends, "cancelled", "question_send_failed"], [unclearSends, "pending_confirmation", "question_outcome_unknown"],
+  ]) for (const [name, error] of Object.entries(errors)) {
+    const f = await telegramFixture(t);
+    f.rejectSends(error);
+    const row = await f.capture(f.seed());
+    assert.deepEqual([f.sent.length, row.reminderStatus], [1, status], name);
+    assert.deepEqual(f.warnings, [`plur1bus-reminder: code=${code}`], name);
+  }
 });

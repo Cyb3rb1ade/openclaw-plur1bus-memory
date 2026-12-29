@@ -1,4 +1,5 @@
 import { join } from "node:path";
+import { describeError } from "../../lib/log-redact.js";
 import { memoryContextFromPrincipal } from "../identity/principal.js";
 import { memoryOpError } from "./errors.js";
 
@@ -19,7 +20,7 @@ export function createMemoryOpsContext({ host, logger, getWorkspaceAliases = () 
     try {
       hostDir = typeof host.capabilities?.memoryArchiveDir === "function" ? host.capabilities.memoryArchiveDir() : "";
     } catch (error) {
-      logger?.warn?.(`memory-ops: host archive dir unavailable: ${error?.message ?? error}`);
+      logger?.warn?.(`memory-ops: host archive dir unavailable: ${describeError(error)}`);
       throw memoryOpError("storage", "archive directory unavailable");
     }
     return typeof hostDir === "string" && hostDir ? hostDir : join(host.stateDir, "memory", "_archive");
@@ -45,6 +46,7 @@ export function createMemoryOpsContext({ host, logger, getWorkspaceAliases = () 
   };
   const drain = async () => { await Promise.allSettled([...activeOperations]); };
   return {
+    archiveDir: archiveDirOf,
     assertOpen,
     activeOperations,
     track,
@@ -75,11 +77,15 @@ export function createMemoryOpsContext({ host, logger, getWorkspaceAliases = () 
         memoryCtx = memoryContextFromPrincipal(p, { workspaceDir, logger, ...(workspaceAliases ? { workspaceAliases } : {}) });
       } catch (error) {
         // A proved principal whose claims contradict the agent's workspace (e.g. "conflicting workspace identity").
-        logger?.warn?.(`memory-ops: principal rejected: ${error?.message ?? error}`);
+        logger?.warn?.(`memory-ops: principal rejected: ${describeError(error)}`);
         throw memoryOpError("denied", "principal does not match the agent's workspace");
       }
       if (target && memoryCtx.trust !== "proved") throw memoryOpError("denied", `sharing to ${target} requires a proved principal`);
-      return { agentId: memoryCtx.agentId, memoryCtx, workspaceDir, archiveDir: archiveDirOf() };
+      // Who tombstones, trust states and audit lines name as the decider.
+      const decidedBy = a.operator === true
+        ? { actor: "operator", actorType: "operator" }
+        : { actor: memoryCtx.userPrincipal || `principal:${memoryCtx.agentId}`, actorType: "human" };
+      return { agentId: memoryCtx.agentId, memoryCtx, workspaceDir, archiveDir: archiveDirOf(), decidedBy };
     },
   };
 }

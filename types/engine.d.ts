@@ -1,9 +1,9 @@
 /**
  * types/engine.d.ts — the frozen PLUR1BUS engine contract.
  *
- * Contract version 1.17.0 (frozen at 1.0.0 on 2026-09-22, owner decision B8;
- * amended seventeen times under the policy below — see the changelog at the end
- * of this header).
+ * The current version is `ContractVersion` below (frozen at 1.0.0 on
+ * 2026-09-22, owner decision B8; amended since under the policy below — see the
+ * changelog at the end of this header).
  *
  * This file reconciles the four places Phase 0 sketched the same API
  * differently (review-report finding S4). Where ADR-002 and
@@ -49,10 +49,11 @@
  *            1.16.0 — MemoryOps.link(id, req, p, a) (owner decision 2026-10-19: attach an imported duplicate to an existing card as an additional source instead of storing a duplicate; sidecar `_links/`, the card row is never written; idempotent per sourceRef); MemoryCard.links? (show/list); MemoryUnimportResult.links? (unimport of a run unlinks that run's links, the card stays); Engine.capabilities (EngineCapabilities, `memoryLink: true`); no breaking change to existing callers.
  *            1.17.0 — AdminOps.reembedding.validate({ id }) (the coordinator's validating → ready_to_switch step: target generation check and semantic recall probe, so a host that owns its switch can finish a migration); a failed validation rejects and leaves the record in validating; no breaking change to existing callers.
  *            1.18.0 — AdminOps.reembedding.{driver.start|pause|status, cancel, discard, cleanup, reissueToken, rollbackSwitch, estimate, neo.scan|start|pause|skip|status} (7.27.0 re-embedding: background copy driver, lifecycle, cost/size estimate, Neo sidecar, switch rollback); every call is an explicit admin action, nothing starts on its own; no breaking change to existing callers.
+ *            1.19.0 — AgentContext.operator? (operator path and Gateway clients: records name the operator as the decider instead of the person whose identity the call borrows); rights are unchanged; no breaking change to existing callers. Also: AdminOps.reembedding.{plan, apply, resume, validate, rollback, status, switch} and AdminOps.workspacePolicy.get declare the arguments they have always required (ReembeddingTarget, WorkspacePolicyIdentity); a call without them never worked at runtime.
  */
 
-// 1.18.0: AdminOps.reembedding driver, lifecycle, estimate, neo and rollbackSwitch.
-export type ContractVersion = "1.18.0";
+// 1.19.0: AgentContext.operator.
+export type ContractVersion = "1.19.0";
 
 /* ------------------------------------------------------------------ */
 /* Primitives                                                          */
@@ -117,6 +118,10 @@ export interface AgentContext {
   origin: TurnOrigin;
   /** Fail-closed: unknown means true. */
   background: boolean;
+  /** 1.19.0: the call borrows the principal's identity (operator path, Gateway client):
+   *  what it changes is recorded as decided by the operator, not by that person.
+   *  Never widens a right. */
+  operator?: boolean;
   jobId?: string;
   parentRunId?: string;
 }
@@ -736,17 +741,33 @@ export interface ObsidianOps {
   confirm(nonce: string, p: Principal, a: AgentContext): Promise<ObsidianConfirmResult>;
 }
 
+/** The embedding a migration moves to. `secretRef` names the key of a remote provider, never the key itself. */
+export interface ReembeddingTarget {
+  fingerprint: { provider: string; model: string; dimensions: number; [field: string]: unknown };
+  secretRef?: { source: "env" | "store" | "file" | "exec"; provider: string; id: string };
+}
+
+export interface WorkspacePolicyIdentity { agentId: AgentId; workspaceIdentity: string }
+
 export interface AdminOps {
   /** @deprecated 1.6.0: alias of `Engine.memory.share`; removed with 2.0 (E6). */
   share(id: string, target: "workspace" | "user", p: Principal, a: AgentContext, opts?: { allowSensitive?: boolean }): Promise<MemoryShareResult>;
   /** @deprecated 1.6.0: alias of `Engine.memory.forget`; removed with 2.0 (E6). */
   forget(id: string, p: Principal, a: AgentContext): Promise<MemoryForgetResult>;
   reembedding: {
-    plan(): Promise<unknown>; apply(): Promise<unknown>; resume(): Promise<unknown>;
+    /** Writes the migration record and answers with the confirmation token the next steps need. Only the text space can be planned here. */
+    plan(req: { id: string; target: ReembeddingTarget; targetGeneration?: string; space?: "text"; confirmationTtlMs?: number }): Promise<unknown>;
+    /** Copies a bounded number of batches; `resume` continues until the record is `validating`. */
+    apply(req: { id: string; token: string }): Promise<unknown>;
+    resume(req: { id: string; token: string }): Promise<unknown>;
     /** 1.17.0: `validate({ id })` moves a fully copied migration from `validating` to `ready_to_switch` after the
      *  target generation check and the semantic recall probe; on failure it rejects and the record stays `validating`. */
-    validate(): Promise<unknown>;
-    rollback(): Promise<unknown>; status(): Promise<unknown>; switch(): Promise<unknown>;
+    validate(req: { id: string }): Promise<unknown>;
+    /** Only builds the request for a reverse migration of a completed one; `rollbackSwitch` switches back. */
+    rollback(req: { completedId: string; newMigrationId: string }): Promise<unknown>;
+    /** The migration record, or null for an unknown id. */
+    status(id: string): Promise<unknown>;
+    switch(req: { id: string; token: string }): Promise<unknown>;
     /** 1.18.0: background copy driver. `start` runs only on this explicit call; `pause` stops at the next safe point. */
     driver: {
       start(req: { id: string; token?: string }): Promise<unknown>;
@@ -774,7 +795,12 @@ export interface AdminOps {
       status(id?: string): unknown;
     };
   };
-  workspacePolicy: { get(): Promise<unknown>; list(): Promise<unknown>; set(patch: unknown): Promise<unknown> };
+  workspacePolicy: {
+    get(identity: WorkspacePolicyIdentity): Promise<unknown>;
+    list(): Promise<unknown>;
+    /** `patch`: the identity plus `enabled`, `expectedRevision` (0 when no policy is stored) and `actorId`. */
+    set(patch: unknown): Promise<unknown>;
+  };
   obsidian: ObsidianOps;
   /** Store schema migration (E2, variant a). Rejects with MemoryOpError: `conflict` when `from` is not the store's
    *  current version, `invalid-input` for an unknown or downgrading `to`, `storage` when the marker is unreadable. */
@@ -919,7 +945,7 @@ export interface MemoryProposalListResult {
   /** Proposals the agent filed or received, newest first. */
   items: MemoryProposal[];
   truncated: boolean;
-  /** Proposal files that could not be parsed; never silently dropped. */
+  /** Proposal files and folders that could not be read; never silently dropped. */
   unreadable: number;
 }
 /** `id` is the refreshed shared copy, `sourceId` the corrected original (both new ids). */

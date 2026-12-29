@@ -35,6 +35,10 @@ test("explicit licence, progress, durable readiness and scoped removal", async t
   const state = restored.status("d1-2b");
   assert.equal(state.state, "ready");
   assert.equal(state.acceptedAt, "1970-01-01T00:00:10.000Z");
+  // N58-C-7: a damaged state file is replaced by the next download.
+  await writeFile(join(stateRoot, "_local-decision", "d1-2b", "state.json"), "");
+  assert.equal(restored.status("d1-2b").errorCode, "state_invalid");
+  assert.equal((await (await restored.download("d1-2b", true)).done).state, "ready");
   await restored.remove("d1-2b");
   assert.equal(restored.status("d1-2b").state, "missing");
   assert.equal(await readFile(join(stateRoot, "keep"), "utf8"), "fixture");

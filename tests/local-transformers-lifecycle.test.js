@@ -259,6 +259,27 @@ describe("local Transformers.js lifecycle", () => {
     await borrower.shutdown();
   });
 
+  it("N63-C-3: a load that fails while its owner shuts down leaves the pool usable for the next owner", async () => {
+    const key = "fixture/failed-load-during-close";
+    const owner = createSharedLocalModelLease({ key, owner: true });
+    await owner.activate();
+    const borrower = createSharedLocalModelLease({ key, requireOwner: true });
+    let fail;
+    const loading = borrower.acquire(() => new Promise((_, reject) => { fail = reject; }));
+    const outcome = assert.rejects(loading, /model download failed/);
+    await new Promise((resolve) => setImmediate(resolve));
+    const released = owner.release();
+    fail(new Error("model download failed"));
+    assert.equal(await released, true);
+    await outcome;
+
+    const successor = createSharedLocalModelLease({ key, owner: true });
+    await successor.activate();
+    const pipeline = Object.assign(async () => {}, { async dispose() {} });
+    assert.equal(await successor.acquire(async () => pipeline), pipeline);
+    await successor.release();
+  });
+
   it("rejects incompatible process-global pool state with an explicit ABI diagnostic", async () => {
     const poolSymbol = Symbol.for("@cyb3rb1ade/plur1bus-memory/shared-local-transformers-model-pool");
     const previous = globalThis[poolSymbol];

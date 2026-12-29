@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 
 import { runSkillMiner } from "../lib/jobs/skill-miner.js";
-import { writeProposal } from "../lib/jobs/skill-miner/proposal-writer.js";
+import { readProposals, writeProposal } from "../lib/jobs/skill-miner/proposal-writer.js";
 import { createFakeWorkshopHost } from "./helpers/fake-workshop-host.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
 
@@ -157,5 +157,52 @@ describe("miner and failed Workshop publishes", () => {
     assert.equal(report.skippedArchivedTarget, 1);
     assert.equal(t.host.calls.length, 0);
     assert.deepEqual(t.memoEntries().map((e) => e.reason), ["archived_target"]);
+  });
+});
+
+describe("miner run scope", () => {
+  it("simulates creates and extensions without changing proposals or publishing", async () => {
+    for (const withBase of [false, true]) {
+      const t = setup({ withBase });
+      t.state.answer = () => llmAnswer(withBase ? { skillName: "municipal-new-name", targetSkillName: "municipal-work" } : {});
+      const before = readProposals(t.dir);
+      const simulated = await t.run(ROWS, { dryRun: true });
+      assert.equal(simulated.proposalsPlanned, 1);
+      assert.equal(simulated.workshopPublishFailed, 0);
+      assert.equal(t.host.calls.length, 0);
+      assert.deepEqual(readProposals(t.dir), before);
+      if (!withBase) assert.equal((await t.run(ROWS)).proposalsCreated, 1);
+    }
+  });
+
+  it("uses the configured confidence for the prompt, cache validation and proposal", async () => {
+    const t = setup();
+    const response = llmAnswer({ confidence: 0.55 });
+    let prompt;
+    let valid;
+    const run = await t.run(ROWS, { minConfidence: 0.5, callLlm: async (messages, cfg) => {
+      prompt = messages[0].content;
+      valid = cfg.resultCacheContext.validateResult(JSON.stringify({ confidence: 0.55 }));
+      return response;
+    } });
+    assert.match(prompt, /Confidence below 0\.5 means skip/);
+    assert.equal(valid, false);
+    assert.equal(run.proposalsCreated, 1);
+  });
+
+  it("shares the proposal cap and queue-full signal across partitions", async () => {
+    for (const full of [false, true]) {
+      const runBudget = { remaining: 1, queueFull: false };
+      const a = setup({ hostOptions: { extraDrafts: full ? 50 : 0 } });
+      const b = setup();
+      a.state.answer = b.state.answer = () => llmAnswer();
+      const first = await a.run(ROWS, { runBudget });
+      assert.equal(first.proposalsCreated, full ? 0 : 1);
+      assert.equal(runBudget.queueFull, full);
+      const second = await b.run(ROWS, { runBudget });
+      assert.equal(second.proposalsCreated, 0);
+      assert.equal(b.host.calls.length, 0);
+      assert.equal(b.state.llmCalls, 0);
+    }
   });
 });

@@ -24,6 +24,8 @@ import { join } from "node:path";
 import plugin, { MemoryDB } from "../index.js";
 import { checkAccess } from "../lib/acl-middleware.js";
 import { runWikiCommand } from "../lib/wiki-command.js";
+import { AgentDbPool } from "../engine/store/agent-db-pool.js";
+import { readRemovals } from "../lib/tombstone.js";
 import {
   resolveHostCommandMemoryContext,
   resolveMemoryRequestContext,
@@ -64,7 +66,7 @@ function makeTable({
   wikiRows = [],
   memoryRows = [],
   supportsWhere = true,
-  queryRows = [],
+  queryRows = null,
   whereError = null,
   fallbackError = null,
   whereSpy = () => {},
@@ -99,7 +101,15 @@ function makeTable({
     },
     delete: deleteSpy,
     query: () => ({
-      where: () => ({ limit: () => ({ toArray: async () => queryRows }) }),
+      where: (clause) => ({
+        limit: () => ({
+          toArray: async () => queryRows ?? wikiRows.filter((row) => clause === `id = "${row.id}"`),
+        }),
+        toArray: async () => {
+          whereSpy(clause);
+          return wikiRows;
+        },
+      }),
     }),
   };
 }
@@ -108,7 +118,7 @@ function makeDb({
   wikiRows = [],
   memoryRows = [],
   supportsWhere = true,
-  queryRows = [],
+  queryRows = null,
   whereError = null,
   fallbackError = null,
   whereSpy = () => {},
@@ -242,6 +252,7 @@ function workspaceWiki(memoryCtx, overrides = {}) {
     workspaceId: memoryCtx.workspaceIdentity,
     workspaceKey: memoryCtx.workspaceIdentity,
     ownerUserId: "",
+    origin: "note",
     ...overrides,
   };
 }
@@ -538,13 +549,53 @@ describe("wiki-command smoke", () => {
       wikiRows,
       deleteSpy: async (sql) => { deleted.push(sql); },
     });
+    db.registryRoot = join(makeTempDir("wiki-registry-"), "store");
     const result = await runWikiCommand(commandCtx, makeDeps(db, {
       archiveDir,
       ctx: memoryCtx,
       workspaceDir: archiveDir,
     }));
+    assert.deepEqual(readRemovals(db.registryRoot, memoryCtx.agentId).removals.map((note) => note.memoryId),
+      ["aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"], "N55-A-4: a restore must know that the entry was deleted");
     assert.ok(deleted.length > 0, `delete should have been called, result: ${result.text}`);
     assert.ok(deleted[0].includes("aaaaaaaa"), "should delete the wiki entry by its UUID");
+  });
+
+  describe("N56-F-2 a delete that throws", () => {
+    const failing = (afterError) => {
+      const commandCtx = makeCtx(`delete id:${OWNER_WIKI_ID}`, { workspaceDir: archiveDir, workspaceId: undefined, lang: "de" });
+      const memoryCtx = memoryContextFor(commandCtx);
+      const row = workspaceWiki(memoryCtx, { id: OWNER_WIKI_ID, text: "Kimi wiki entry", summary: "[Wiki] Kimi" });
+      const db = makeDb({ queryRows: [row], getByIdFn: async () => row });
+      db.registryRoot = join(makeTempDir("wiki-registry-"), "store");
+      // MemoryDB.delete refuses a row an overlapping call has already removed with this same error.
+      db.delete = async () => {
+        afterError(db);
+        throw new Error("Missing or ambiguous deletion target");
+      };
+      return {
+        run: () => runWikiCommand(commandCtx, makeDeps(db, { archiveDir, ctx: memoryCtx, workspaceDir: archiveDir })),
+        noted: () => readRemovals(db.registryRoot, memoryCtx.agentId).removals.map((note) => note.memoryId),
+      };
+    };
+
+    it("reports the entry as deleted and keeps the removal note once the row is gone", async () => {
+      const f = failing((db) => { db.table.query = () => ({ where: () => ({ limit: () => ({ toArray: async () => [] }) }) }); });
+      assert.match((await f.run()).text, /Wiki-Eintrag gelöscht/);
+      assert.deepEqual(f.noted(), [OWNER_WIKI_ID], "a restore must keep the entry deleted");
+    });
+
+    it("says NOT deleted and withdraws the note while the row is still there", async () => {
+      const f = failing(() => {});
+      assert.match((await f.run()).text, /NICHT gelöscht: Error textLen=/);
+      assert.deepEqual(f.noted(), []);
+    });
+
+    it("keeps the note and claims nothing when the row cannot be read", async () => {
+      const f = failing((db) => { db.table.query = () => { throw new Error("unreadable"); }; });
+      assert.match((await f.run()).text, /^Unklar/);
+      assert.deepEqual(f.noted(), [OWNER_WIKI_ID]);
+    });
   });
 
   it("wikiDelete rejects non-wiki entry by ID — does not call delete", async () => {
@@ -706,8 +757,22 @@ describe("wiki-command smoke", () => {
     assert.ok(!deleted.some(sql => sql.includes("eeee")), "must NOT delete the normal memory (eee...)");
   });
 
+  it("adds an entry which only resembles an existing one, unless the former policy is on", async () => {
+    const ctx = memoryContextFor(makeCtx("add Local: allowed body"));
+    for (const [policy, count] of [[undefined, 1], ["exact", 1], ["semantic", 0]]) {
+      const stored = [];
+      const db = makeDb({
+        findSimilarFn: async () => [{ entry: workspaceWiki(ctx), score: 0.99 }],
+        storeSpy: async (entry) => stored.push(entry),
+      });
+      await runDirect("add Local: allowed body", db, { ctx, archiveDir, cfg: { security: { allowedUserIds: [OWNER_USER] }, merging: { policy } } });
+      assert.equal(stored.length, count, String(policy));
+    }
+  });
+
   it("previews only an own active wiki duplicate", async () => {
     const ctx = memoryContextFor(makeCtx("add Local: allowed body"));
+    const same = { text: "Local: allowed body" };
     const stored = [];
     const duplicateCalls = [];
     const db = makeDb({
@@ -715,7 +780,7 @@ describe("wiki-command smoke", () => {
         duplicateCalls.push(args);
         return [
           { entry: foreignUserMemory(ctx), score: 0.99 },
-          { entry: workspaceWiki(ctx), score: 0.94 },
+          { entry: workspaceWiki(ctx, same), score: 0.94 },
         ];
       },
       storeSpy: async (entry) => stored.push(entry),
@@ -729,6 +794,15 @@ describe("wiki-command smoke", () => {
     assert.equal(duplicateCalls.length, 1);
     assert.equal(duplicateCalls[0][1], "Local: allowed body");
     assert.equal(duplicateCalls[0][2], 0.92);
+    const eligible = duplicateCalls[0][3];
+    assert.equal(eligible({ entry: foreignUserMemory(ctx) }), false);
+    assert.ok(eligible({ entry: workspaceWiki(ctx, { ...same, expiresAt: 0n }) }));
+    // The requested entry is permanent and belongs to the workspace.
+    for (const other of [{ expiresAt: BigInt(REQUEST_NOW + 1) }, { scope: "agent-private", workspaceId: "", workspaceKey: "" },
+      { validUntil: BigInt(REQUEST_NOW + 1) }, { origin: "dm" }, { sourceUrl: "https://example.org/a" }, { sensitivity: "banal", sensitivitySource: "rules" }]) {
+      assert.equal(eligible({ entry: workspaceWiki(ctx, { ...same, ...other }) }), false, JSON.stringify(other, (_, v) => typeof v === "bigint" ? String(v) : v));
+    }
+    assert.equal(eligible({ entry: workspaceWiki(ctx, { ...same, expiresAt: BigInt(REQUEST_NOW) }) }), false);
   });
 
   it("does not let foreign or normal-memory duplicates suppress an add", async () => {
@@ -819,7 +893,7 @@ describe("wiki-command smoke", () => {
       },
     };
     const db = makeDb({
-      wikiRows: [workspaceWiki(ctx)],
+      wikiRows: [workspaceWiki(ctx, { text: "Purpose query: body" })],
       whereSpy: (clause) => whereClauses.push(clause),
     });
 
@@ -1082,7 +1156,7 @@ describe("wiki-command smoke", () => {
 
     const result = await runDirect("safe failure", db, { ctx, logger, archiveDir });
 
-    assert.match(result.text, /No entry found|Kein Eintrag/);
+    assert.match(result.text, /Wiki error|Wiki-Fehler/);
     assert.ok(debugCalls.length >= 2);
     const logged = JSON.stringify(debugCalls);
     assert.doesNotMatch(logged, /top-secret-token|victim body/i);
@@ -1438,7 +1512,7 @@ describe("wiki-command smoke", () => {
       deleteSpy: async () => { deletes++; },
     });
 
-    const result = await runDirect("delete project", db, {
+    const result = await runDirect("delete own wiki preview", db, {
       ctx,
       archiveDir: localArchiveDir,
       workspaceDir: otherWorkspaceDir,
@@ -1453,6 +1527,24 @@ describe("wiki-command smoke", () => {
       readJsonl(join(otherWorkspaceDir, ".adaptive-learning", "destructive-ops.jsonl")).length,
       0,
     );
+  });
+
+  it("V2-23: retries only the wiki audit after a committed delete", async () => {
+    const workspaceDir = realpathSync(makeTempDir("wiki-audit-retry-"));
+    const archiveDir = makeTempDir("wiki-audit-archive-");
+    const ctx = memoryContextFor(makeCtx("", { workspaceDir, workspaceId: undefined }));
+    const log = join(workspaceDir, ".adaptive-learning", "destructive-ops.jsonl");
+    let deletes = 0;
+    const db = makeDb({
+      getByIdFn: async () => workspaceWiki(ctx),
+      deleteSpy: async () => { deletes++; mkdirSync(log, { recursive: true }); },
+    });
+    const run = () => runDirect("delete id:" + OWNER_WIKI_ID, db, { ctx, archiveDir, commandCtx: { workspaceDir, workspaceId: undefined } });
+    assert.equal((await run()).committed, true);
+    rmSync(log, { recursive: true });
+    assert.match((await run()).text, /deleted|gelöscht/i);
+    assert.equal(readJsonl(log).length, 1);
+    assert.equal(deletes, 1);
   });
 
   it("archives first, awaits UUID delete, then writes exactly one destructive audit entry", async (t) => {
@@ -1505,6 +1597,49 @@ describe("wiki-command smoke", () => {
     assert.equal(typeof audit[0].timestamp, "string");
   });
 
+  it("N59-F-6 an unreadable store is a failure, not a missing entry", async () => {
+    const commandCtx = { workspaceDir: archiveDir, workspaceId: undefined };
+    const ctx = memoryContextFor(makeCtx("", commandCtx));
+    const unreadable = () => {
+      const db = makeDb({
+        whereError: new Error("read failed"), fallbackError: new Error("read failed"),
+        getByIdFn: async () => { throw new Error("read failed"); },
+      });
+      db.table.query = () => { throw new Error("read failed"); };
+      return db;
+    };
+    for (const args of ["spare key", "delete spare key", `delete id:${OWNER_WIKI_ID}`]) {
+      const { text } = await runDirect(args, unreadable(), { ctx, archiveDir, commandCtx });
+      assert.match(text, /Wiki error|Wiki-Fehler/, args);
+      const { text: absent } = await runDirect(args, makeDb(), { ctx, archiveDir, commandCtx });
+      assert.match(absent, /No entry found|Kein Eintrag/, args);
+    }
+  });
+
+  it("N59-F-5 a failed wiki command names no host path and leaves a log line", async (t) => {
+    const workspaceDir = realpathSync(makeTempDir("plur1bus-wiki-path-ws-"));
+    const localArchiveDir = realpathSync(makeTempDir("plur1bus-wiki-path-archive-"));
+    t.after(() => {
+      rmSync(workspaceDir, { recursive: true, force: true });
+      rmSync(localArchiveDir, { recursive: true, force: true });
+    });
+    const failing = async () => { throw new Error("LanceError(IO): /home/someone/.openclaw/memories.lance/data/0.lance not found"); };
+    const commandCtx = { workspaceDir, workspaceId: undefined };
+    const ctx = memoryContextFor(makeCtx("", commandCtx));
+    const db = makeDb({ getByIdFn: async () => workspaceWiki(ctx), queryRows: [workspaceWiki(ctx)], deleteSpy: failing });
+    for (const [args, options] of [
+      [`delete id:${OWNER_WIKI_ID}`, { ctx, archiveDir: localArchiveDir, commandCtx }],
+      ["spare key", { ctx, commandCtx, embeddings: { embed: failing, embedQuery: failing } }],
+      ["add Key: behind the door", { ctx, commandCtx, embeddings: { embed: failing, embedQuery: failing } }],
+    ]) {
+      const warnings = [];
+      const { text } = await runDirect(args, db, { ...options, logger: { warn: line => warnings.push(line), debug() {} } });
+      assert.match(text, /textLen=\d+ sha=/, args);
+      assert.doesNotMatch(text + warnings.join(), /someone|LanceError/);
+      assert.equal(warnings.filter(line => line.includes("wiki.")).length, 1, args);
+    }
+  });
+
   it("does not audit when the UUID delete fails after archiving", async (t) => {
     const workspaceDir = realpathSync(makeTempDir("plur1bus-wiki-id-fail-ws-"));
     const localArchiveDir = realpathSync(makeTempDir("plur1bus-wiki-id-fail-archive-"));
@@ -1516,6 +1651,7 @@ describe("wiki-command smoke", () => {
     const ctx = memoryContextFor(commandCtx);
     const db = makeDb({
       getByIdFn: async () => workspaceWiki(ctx),
+      queryRows: [workspaceWiki(ctx)],
       deleteSpy: async () => { throw new Error("delete failed"); },
     });
 
@@ -1538,8 +1674,8 @@ describe("wiki-command smoke", () => {
     const deleteCalls = [];
     const db = makeDb({
       wikiRows: [
-        foreignWorkspaceWiki(ctx),
-        workspaceWiki(ctx, { text: "own project wiki", summary: "own project wiki" }),
+        foreignWorkspaceWiki(ctx, { summary: "[Wiki] project" }),
+        workspaceWiki(ctx, { text: "project: own wiki", summary: "[Wiki] project" }),
       ],
       deleteSpy: async (sql) => deleteCalls.push(sql),
     });
@@ -1612,12 +1748,12 @@ describe("wiki-command smoke", () => {
       id: `${String(index + 1).padStart(8, "0")}-3333-4333-8333-333333333333`,
       _distance: (index + 1) / 100,
       text: `foreign delete secret ${index + 1}`,
-      summary: `foreign delete secret ${index + 1}`,
+      summary: "[Wiki] bounded",
     }));
     const own = workspaceWiki(ctx, {
       _distance: 0.2,
       text: "own bounded delete result",
-      summary: "own bounded delete result",
+      summary: "[Wiki] bounded",
     });
     const deletes = [];
     const db = makeDb({
@@ -1640,7 +1776,7 @@ describe("wiki-command smoke", () => {
     assert.equal(audit[0].via, "query");
   });
 
-  it("uses query embedding purpose and audits one successful query delete after settlement", async (t) => {
+  it("audits one successful delete by term after settlement, without asking the embedder", async (t) => {
     const workspaceDir = realpathSync(makeTempDir("plur1bus-wiki-query-audit-ws-"));
     const localArchiveDir = realpathSync(makeTempDir("plur1bus-wiki-query-audit-archive-"));
     t.after(() => {
@@ -1669,7 +1805,7 @@ describe("wiki-command smoke", () => {
       },
     };
 
-    const result = await runDirect("delete project", db, {
+    const result = await runDirect("delete Own  WIKI preview", db, {
       ctx,
       embeddings,
       archiveDir: localArchiveDir,
@@ -1677,8 +1813,7 @@ describe("wiki-command smoke", () => {
     });
 
     assert.match(result.text, /deleted|gelöscht/i);
-    assert.deepEqual(calls[0], ["embedQuery", "project", { agentId: OWNER_AGENT }]);
-    assert.equal(calls[1], "delete:settled");
+    assert.deepEqual(calls, ["delete:settled"]);
     const audit = readJsonl(auditPath);
     assert.equal(audit.length, 1);
     assert.equal(audit[0].via, "query");
@@ -1817,7 +1952,7 @@ describe("wiki-command smoke", () => {
     assert.deepEqual(events, []);
 
     const invalid = await handler(officialCommandContext("x".repeat(4001)));
-    assert.match(invalid.text, /invalid|ungültig|maximum|Maximal/i);
+    assert.match(invalid.text, /too long: 4001 characters, at most 4000/);
     assert.deepEqual(events, []);
   });
 
@@ -1901,5 +2036,229 @@ describe("wiki-command smoke", () => {
       events.find((event) => Array.isArray(event) && event[0] === "provider:embed"),
       ["provider:embed", "Canonical: body", { agentId: "official-agent" }],
     );
+  });
+
+  it("N15-2-4 wikiDelete delegates to db.delete when available and rejects ambiguous UUIDs on fallback", async (t) => {
+    const archiveDir = realpathSync(makeTempDir("n15-2-4-arch-"));
+    const workspaceDir = realpathSync(makeTempDir("n15-2-4-ws-"));
+    t.after(() => {
+      rmSync(archiveDir, { recursive: true, force: true });
+      rmSync(workspaceDir, { recursive: true, force: true });
+    });
+    const commandCtx = makeCtx("", { workspaceDir, workspaceId: undefined });
+    const ctx = memoryContextFor(commandCtx);
+    const wikiRow = workspaceWiki(ctx, { text: "Wiki entry body", summary: "Wiki entry" });
+
+    // Real MemoryDB path: uses db.delete(safeId) instead of bypassing to db.table.delete.
+    let dbDeleteId = null;
+    let rawDeleteCalled = false;
+    const dbWithDelete = {
+      ...makeDb({
+        wikiRows: [wikiRow],
+        getByIdFn: async (id) => (id === OWNER_WIKI_ID ? wikiRow : null),
+        deleteSpy: async () => { rawDeleteCalled = true; },
+      }),
+      delete: async (id) => { dbDeleteId = id; },
+    };
+    const res = await runDirect(`delete id:${OWNER_WIKI_ID}`, dbWithDelete, {
+      ctx,
+      archiveDir,
+      commandCtx: { workspaceDir, workspaceId: undefined },
+    });
+    assert.match(res.text, /^🗑/);
+    assert.equal(dbDeleteId, OWNER_WIKI_ID);
+    assert.equal(rawDeleteCalled, false);
+
+    // Query path without db.delete: rejects duplicate UUIDs before raw table.delete.
+    let dupDeleteCalled = false;
+    const dupDb = makeDb({
+      wikiRows: [wikiRow],
+      getByIdFn: async () => wikiRow,
+      queryRows: [wikiRow, { ...wikiRow, memoryKind: "memory" }],
+      deleteSpy: async () => { dupDeleteCalled = true; },
+    });
+    const dupRes = await runDirect("delete Wiki entry body", dupDb, {
+      ctx,
+      archiveDir,
+      commandCtx: { workspaceDir, workspaceId: undefined },
+    });
+    assert.equal(dupDeleteCalled, false);
+    assert.match(dupRes.text, /Archive failed|Archivierung fehlgeschlagen/i);
+  });
+
+  it("N17-2-2 wikiDelete holds DB lease until late MemoryDB.delete timeout settlement and writes audit", async (t) => {
+    const { TimeoutError } = await import("../lib/with-timeout.js");
+    const archiveDir = realpathSync(makeTempDir("n17-2-2-arch-"));
+    const workspaceDir = realpathSync(makeTempDir("n17-2-2-ws-"));
+    t.after(() => {
+      rmSync(archiveDir, { recursive: true, force: true });
+      rmSync(workspaceDir, { recursive: true, force: true });
+    });
+    const commandCtx = makeCtx(`delete id:${OWNER_WIKI_ID}`, { workspaceDir, workspaceId: undefined });
+    const ctx = memoryContextFor(commandCtx);
+    const wikiRow = workspaceWiki(ctx, { text: "Wiki timeout body", summary: "Wiki timeout" });
+    const gate = Promise.withResolvers();
+    let leaseReleased = false;
+    let settledInsideLease = false;
+    const db = {
+      ...makeDb({
+        wikiRows: [wikiRow],
+        getByIdFn: async (id) => (id === OWNER_WIKI_ID ? wikiRow : null),
+      }),
+      delete: async (id) => {
+        const settlement = gate.promise.then(() => {
+          settledInsideLease = !leaseReleased;
+        });
+        throw new TimeoutError(`MemoryDB.delete:${id}`, 25_000, settlement);
+      },
+    };
+    const pool = {
+      async withDb(_agentId, fn) {
+        try {
+          return await fn(db);
+        } finally {
+          leaseReleased = true;
+        }
+      },
+    };
+    const pending = runWikiCommand(commandCtx, {
+      pool,
+      embeddings: { embed: async () => [1, 0], embedQuery: async () => [1, 0] },
+      llmCfg: null,
+      callLlm: null,
+      memoryCtx: ctx,
+      archiveDir,
+      workspaceDir,
+      logger: { info() {}, warn() {}, error() {}, debug() {} },
+    });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(leaseReleased, false, "withDb lease must stay held while delete settles");
+    gate.resolve();
+    const res = await pending;
+    assert.equal(settledInsideLease, true);
+    assert.match(res.text, /^🗑/);
+    const auditFile = join(workspaceDir, ".adaptive-learning", "destructive-ops.jsonl");
+    const lines = readFileSync(auditFile, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(lines.filter((e) => e.event === "memory.deleted" && e.memoryId === OWNER_WIKI_ID).length, 1);
+  });
+
+  it("N18-2-2 wikiDelete handles rejected pre-write TimeoutError settlement without ReferenceError", async (t) => {
+    const { TimeoutError } = await import("../lib/with-timeout.js");
+    const archiveDir = realpathSync(makeTempDir("n18-2-2-arch-"));
+    const workspaceDir = realpathSync(makeTempDir("n18-2-2-ws-"));
+    t.after(() => {
+      rmSync(archiveDir, { recursive: true, force: true });
+      rmSync(workspaceDir, { recursive: true, force: true });
+    });
+    const commandCtx = makeCtx(`delete id:${OWNER_WIKI_ID}`, { workspaceDir, workspaceId: undefined });
+    const ctx = memoryContextFor(commandCtx);
+    const wikiRow = workspaceWiki(ctx, { text: "Wiki pre-write timeout body", summary: "Wiki pre-write" });
+    const debugLogs = [];
+    const db = {
+      ...makeDb({
+        wikiRows: [wikiRow],
+        getByIdFn: async (id) => (id === OWNER_WIKI_ID ? wikiRow : null),
+        queryRows: [wikiRow],
+      }),
+      delete: async () => {
+        const settlement = Promise.reject(new Error("late init failed"));
+        settlement.catch(() => {});
+        throw new TimeoutError("MemoryDB.init", 25_000, settlement);
+      },
+    };
+    const pool = { async withDb(_agentId, fn) { return fn(db); } };
+    const res = await runWikiCommand(commandCtx, {
+      pool,
+      embeddings: { embed: async () => [1, 0], embedQuery: async () => [1, 0] },
+      llmCfg: null,
+      callLlm: null,
+      memoryCtx: ctx,
+      archiveDir,
+      workspaceDir,
+      api: { logger: { info() {}, warn() {}, error() {}, debug: (...args) => debugLogs.push(args.join(" ")) } },
+    });
+    assert.doesNotMatch(res.text, /logger is not defined/i);
+    assert.match(res.text, /TimeoutError code=ETIMEOUT/);
+    assert.ok(debugLogs.some((m) => m.includes("wiki.delete.pre-write-timeout-settlement")));
+  });
+});
+
+describe("N60-F-1 a wiki entry is only deleted or answered with when it is meant", () => {
+  const logger = { debug() {}, info() {}, warn() {}, error() {} };
+  /** Real store with orthogonal unit vectors: L2² = 2, score 0.33, for unrelated texts. */
+  function openWiki(t, topics) {
+    const root = realpathSync(makeTempDir("wiki-n60-"));
+    const workspaceDir = join(root, "ws");
+    mkdirSync(workspaceDir);
+    mkdirSync(join(root, "mem", "store"), { recursive: true });
+    const pool = new AgentDbPool(join(root, "mem", "store"), 16, logger);
+    t.after(async () => {
+      await pool.shutdown();
+      rmSync(root, { recursive: true, force: true });
+    });
+    const vector = (text) => {
+      const at = topics.findIndex((topic) => topic.test(text));
+      return Array.from({ length: 16 }, (_, index) => index === (at < 0 ? 15 : at) ? 1 : 0);
+    };
+    const embeddings = { embed: async (text) => vector(text), embedQuery: async (text) => vector(text) };
+    const ctx = resolveMemoryRequestContext({ agentId: OWNER_AGENT, workspaceDir, channel: "telegram",
+      accountId: "default", userId: OWNER_USER, chatId: OWNER_USER, chatKind: "private" });
+    const run = async (args) => (await runWikiCommand({ args, lang: "de" }, { pool, embeddings, cfg: {},
+      api: { logger }, archiveDir: join(root, "archive"), ctx, workspaceDir })).text;
+    const texts = () => pool.withDb(OWNER_AGENT, async (db) => {
+      await db.init();
+      return (await db.table.query().toArray()).map((row) => row.text).toSorted();
+    });
+    const remember = (text) => pool.withDb(OWNER_AGENT, (db) => db.store({
+      id: crypto.randomUUID(), text, summary: text, vector: vector(text), agentId: OWNER_AGENT, storedBy: OWNER_AGENT,
+      scope: "agent-private", category: "fact", createdAt: Date.now(), status: "active", memoryKind: "memory",
+    }));
+    return { run, texts, remember };
+  }
+
+  it("keeps the only entry when another term is given, and offers it with its id", async (t) => {
+    const wiki = openWiki(t, [/garage/i, /rasen/i]);
+    await wiki.run("add Garagentor: Code 20*30*40");
+    const reply = await wiki.run("delete Rasenmäher");
+    assert.deepEqual(await wiki.texts(), ["Garagentor: Code 20*30*40"]);
+    assert.match(reply, /Kein Eintrag heißt 'Rasenmäher'\. Nichts gelöscht/);
+    assert.match(reply, /id:[0-9a-f-]{36}\n {4}`Garagentor: Code 20\*30\*40`/);
+    const deleted = await wiki.run(`delete id:${/id:([0-9a-f-]{36})/.exec(reply)[1]}`);
+    assert.equal(deleted, "🗑 Wiki-Eintrag gelöscht (archiviert): Garagentor");
+    assert.deepEqual(await wiki.texts(), []);
+  });
+
+  it("finds the named entry behind closer ones and asks when two share the term", async (t) => {
+    const wiki = openWiki(t, [/^(schuppen|nr )/i, /garage/i]);
+    for (let i = 0; i < 7; i++) await wiki.run(`add Nr ${i}: Regal ${i}`);
+    await wiki.run("add Garagentor Schuppen: Code 4711");
+    // "Schuppen …" is closest to the seven other entries.
+    assert.match(await wiki.run("delete  garagentor  SCHUPPEN"), /gelöscht \(archiviert\): Garagentor Schuppen$/);
+    assert.equal((await wiki.texts()).length, 7);
+    await wiki.run("add WLAN: Gäste");
+    await wiki.run("add WLAN: Werkstatt");
+    const ambiguous = await wiki.run("delete wlan");
+    assert.match(ambiguous, /Mehrere Treffer/);
+    assert.match(ambiguous, /WLAN: Gäste/);
+    assert.match(ambiguous, /WLAN: Werkstatt/);
+    assert.doesNotMatch(ambiguous, /Regal/);
+    assert.equal((await wiki.texts()).length, 9);
+    assert.match(await wiki.run("delete WLAN: Gäste"), /gelöscht/);
+    assert.deepEqual((await wiki.texts()).filter((text) => text.startsWith("WLAN")), ["WLAN: Werkstatt"]);
+  });
+
+  it("reaches the memories when no wiki entry has the asked words", async (t) => {
+    const wiki = openWiki(t, [/garage/i, /eva/i]);
+    await wiki.run("add Garagentor: Code 4711");
+    await wiki.remember("Eva hat am 3. Mai Geburtstag");
+    const reply = await wiki.run("Evas Geburtstag");
+    assert.match(reply, /heißt genau so/);
+    assert.match(reply, /• Eva hat am 3\. Mai Geburtstag\n/);
+    const direct = await wiki.run("Garagentor");
+    assert.match(direct, /\(Wiki\)/);
+    // N60-F-5: without a model the reply has to contain the entry, not only its term.
+    assert.match(direct, /• Garagentor: Code 4711$/);
+    const question = await wiki.run("Wie war der Code am Garagentor?");
+    assert.match(question, /_\n\n• Garagentor: Code 4711\n/);
   });
 });

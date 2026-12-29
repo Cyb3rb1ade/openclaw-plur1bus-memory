@@ -12,6 +12,7 @@ import { registerMaintenanceCli } from "../adapter/openclaw/register-commands.js
 import { INSTANCE_OPERATIONS, registerLocalInference } from "../adapter/openclaw/register-local-inference.js";
 import { fakeApi, fakeInstallOptions, OWNER } from "./helpers/local-inference-registration.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
+import { MAX_CUSTOM_TIMEOUT_MS } from "../lib/decision/endpoint-policy.js";
 
 const SECRET = "sk-test-SECRET-VALUE-0123456789";
 const HASH = "a".repeat(64);
@@ -201,6 +202,19 @@ test("CLI: a refused request exits 1 and never leaves the command; so does an an
   assert.equal((await run("probe")).exit, 1);
   assert.equal((await run("remove", "gpu1")).exit, 1);
   assert.equal(calls.length, 2);
+});
+
+test("N55-E-3 CLI: add and probe outwait every request of a deep probe; other verbs keep the short limit", async () => {
+  const { run, calls } = cli();
+  await run("add", "--id", "gpu1", "--base-url", "https://gpu1.example.com");
+  await run("probe", "gpu1", "--deep");
+  for (const call of calls) {
+    assert.ok(Number(call.options.timeout) > 10 * MAX_CUSTOM_TIMEOUT_MS, call.params.operation);
+  }
+  calls.length = 0;
+  await run("remove", "gpu1");
+  await run("status");
+  assert.deepEqual(calls.map(call => call.options.timeout), ["30000", "30000"]);
 });
 
 test("CLI: start, stop and restart without --slot act on the slots that can, and exit 1 when nothing can", async () => {

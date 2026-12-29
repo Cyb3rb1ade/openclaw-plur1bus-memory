@@ -369,6 +369,7 @@ describe("v7.24.0 Track 3 — Hebel C (chronological & relative-freshness render
     // Input is score-ordered with older BEFORE newer
     const block = formatRelevantMemoriesContext([older, newer], {
       now: Date.parse("2026-06-07T04:15:00.000Z"),
+      timeZone: "UTC",
       chronologicalGrouping: true,
       relativeFreshness: true,
     });
@@ -509,13 +510,13 @@ describe("v7.24.0 Track 3 — Lexical, Query-Refiner, Promotion, Latent Defects 
     const c1 = makeMemoryRow(1, "Checklist item one: verify TLS certificates carefully before deploy", {
       chunkGroupId: "cg-shared",
       sourceTurnId: "turn-1",
-      sourceMessageId: "msg-1",
+      sourceMessageRole: "user", sourceMessageId: "msg-1",
       vector: [1, 0, 0],
     });
     const c2 = makeMemoryRow(2, "Checklist item two: verify TLS certificates carefully before deploy", {
       chunkGroupId: "cg-shared",
       sourceTurnId: "turn-1",
-      sourceMessageId: "msg-1",
+      sourceMessageRole: "user", sourceMessageId: "msg-1",
       vector: [0.999, 0.01, 0],
     });
     const fakeTable = {
@@ -540,13 +541,13 @@ describe("v7.24.0 Track 3 — Lexical, Query-Refiner, Promotion, Latent Defects 
     const d1 = makeMemoryRow(3, "Checklist item one: verify TLS certificates carefully before deploy", {
       chunkGroupId: "cg-a",
       sourceTurnId: "turn-a",
-      sourceMessageId: "msg-a",
+      sourceMessageRole: "user", sourceMessageId: "msg-a",
       vector: [1, 0, 0],
     });
     const d2 = makeMemoryRow(4, "Checklist item one: verify TLS certificates carefully before deploy", {
       chunkGroupId: "cg-b",
       sourceTurnId: "turn-b",
-      sourceMessageId: "msg-b",
+      sourceMessageRole: "user", sourceMessageId: "msg-b",
       vector: [0.999, 0.01, 0],
     });
     const fakeTableDistinct = {
@@ -616,21 +617,19 @@ describe("v7.24.0 Track 3 — Lexical, Query-Refiner, Promotion, Latent Defects 
     const src = readFileSync(join(process.cwd(), "engine/recall/assemble-prompt-context.js"), "utf8");
     // Taste-Gate uses rerankScore with score fallback
     assert.match(src, /relevanceScore: Number\.isFinite\(r\.rerankScore\) \? r\.rerankScore : r\.score/);
-    // semanticCompression opt-in strictly === true, >= 30 word floor for realistic budgets, canonical/excerpted exemptions, trace symbol preserved
+    // semanticCompression opt-in strictly === true, >= 30 word floor for realistic budgets, canonical/excerpted exemptions
     assert.match(src, /semanticCompressionCfg\.enabled === true/);
     assert.match(src, /const promptSemanticLensItems = semanticLensItems;/);
     assert.match(src, /!item\.keepFullText[\s\S]*item\.category !== "canonical"[\s\S]*item\.excerpted !== true/);
     assert.match(src, /if \(!slot\) return \[\];/);
     assert.match(src, /const minSlotWords = Math\.min\(30, tokenBudget\);/);
     assert.match(src, /wordCountOf\(slot\) < minSlotWords/);
-    assert.match(src, /const existingTrace = getMemoryTrace\(item\);/);
-    assert.match(src, /if \(existingTrace\) attachTraceToMemory\(updated, existingTrace\);/);
     // contraCfg strictly === true
     assert.match(src, /contraCfg\.enabled === true/);
     // adaptiveWidth maxExpandedChars raises capChars
     assert.match(src, /capChars = Math\.max\(capChars, adaptiveCfg\.maxExpandedChars\);/);
     // supplementRecall compacts superseded older item first, then displaces unprotected tail
-    assert.match(src, /if \(!accepted && replacements\.size > 0\)/);
+    assert.match(src, /if \(!accepted && newerIds\.length > 0\)/);
     assert.match(src, /displayMaxChars: 180/);
   });
 

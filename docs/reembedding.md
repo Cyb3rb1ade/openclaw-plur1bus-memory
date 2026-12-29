@@ -5,6 +5,28 @@ Dimension), ohne Erinnerungen zu verlieren. Alles ist eine Option: ohne eine
 der unten genannten Aktionen verhält sich PLUR1BUS wie 7.26.1. Nichts wird
 automatisch migriert, heruntergeladen oder umgestellt.
 
+## Voraussetzungen und Wiederholungen
+
+Eine Textmigration unterstützt einen lesbaren Namespace und die gemeinsam
+genutzten Tabellen. Bei mehreren lesbaren Namespaces endet die Planung mit
+`reembedding_multiple_namespaces`. Die Bestandsdaten bleiben unverändert.
+Ein lokales Modell lässt sich trotzdem vorbereiten: Es wird `ready` und nennt
+diesen Code statt eines Migrationsvorschlags.
+Generationsnamen dürfen inklusive des automatisch vergebenen Präfixes
+`generation-` höchstens 64 Zeichen lang sein.
+
+Vor dem Freeze und vor dem Wechsel wartet die Schreibsperre bis zu 30 Sekunden
+auf laufende Schreibvorgänge. Bei `reembedding_writes_pending` kannst du den Wechsel
+wiederholen, sobald diese beendet sind. Hat sich die Quelle seit einer
+älteren Migration ohne Kopierbeleg geändert, plane die Migration neu.
+
+Änderungen an der Workspace-Richtlinie unterbrechen eine Migration nicht.
+
+Die Grenze von 200 nachzuholenden Neo-Einträgen gilt für alle Workspaces
+zusammen. Ältere vorbereitete Vektoren ohne Textprüfsumme kannst du mit einem
+erneuten Neo-Lauf aktualisieren. Bei unvollständiger Wiederherstellung bleibt
+die Sicherung geschützt.
+
 ## Ablauf
 
 1. **Schätzen** (`estimate`): Zeilenzahl, Textmenge, Plattenbedarf und
@@ -13,7 +35,12 @@ automatisch migriert, heruntergeladen oder umgestellt.
    das einige Token).
 2. **Planen** (`plan`, mit `--dry-run` ohne Speichern): legt eine Migration an
    und gibt einmalig ein Bestätigungs-Token aus. Auf Platte liegt nur sein
-   Hash.
+   Hash. Haben mehrere Zeilen einer Tabelle dieselbe ID, lehnt der Plan mit
+   `reembedding_duplicate_ids` ab, bevor etwas eingebettet wird. Agenten-Tabellen
+   bereinigt `scripts/dedupe-memory-ids.mjs`; Gruppen, die kein Paar aus zwei
+   aktiven Zeilen sind, müssen von Hand entschieden werden. Ordner mit einer
+   Tabelle, deren Name keine gültige Agent-ID ist (Sicherungen), werden nicht
+   kopiert und stehen unter `source.skippedPartitions`.
 3. **Kopieren** (`run`, `--wait` zeigt Fortschritt und Restzeit): ein
    Hintergrundjob bettet alle Zeilen in eine isolierte Generation
    (`generations/<id>/`) ein. Schreibzugriffe während der Kopie werden per Delta
@@ -27,8 +54,17 @@ automatisch migriert, heruntergeladen oder umgestellt.
    den `embedding`-Block, alle anderen Optionen bleiben. Der neue Runtime prüft
    Bereitschaft, Speichern und Recall und schließt erst dann ab.
 6. **Rückweg** (`rollback --acknowledge-lost-writes`): stellt die vorherige
-   Generation wieder ein. Was seit dem Umschalten geschrieben wurde, liegt nur
-   in der neuen Generation und geht dabei verloren; deshalb die Bestätigung.
+   Generation wieder ein. Was seit dem Umschalten geschrieben oder geändert
+   wurde (auch mit `/correct`), liegt nur in der neuen Generation und geht dabei
+   verloren; deshalb die Bestätigung. Löschungen bleiben erhalten: Sie werden
+   vor dem Zurückschalten in der vorherigen Generation wiederholt. Gelingt das
+   nicht, meldet der Rückweg `rollback_deletions_failed`, und die neue Generation
+   bleibt aktiv. Agent und Grund stehen im Gateway-Log. Danach den Rückweg
+   wiederholen.
+   Meldet der Rückweg einen Schreibfehler und steht der Vorgang danach auf
+   `rolling_back`, ist offen, ob die Konfiguration geschrieben wurde. Starte
+   den Gateway neu. Beim Start wird der Vorgang abgeschlossen oder
+   zurückgenommen.
 
 Weitere Aktionen: `list` (Ziele und Migrationen), `status`, `validate
 [--catch-up]`, `cancel`, `discard` (entfernt die Zielgeneration einer
@@ -154,6 +190,14 @@ Probiere den Wechsel zuerst an einem Snapshot oder an einem kleinen Agenten:
    für das Umschalten empfohlen, aber keine Voraussetzung (siehe "Umschalten mit
    Delta-Nachzug").
 
+`backup-snapshot.sh` sichert den in `openclaw.json` eingestellten Store nach
+`memory/lancedb-namespaced` im Snapshot. Namespaces und Pools neben dem Store
+und ein mit `neo.statePath` ausgelagerter Neo-Ordner liegen unter `places/`.
+Wartungsskripte lösen `$include`
+nicht auf: Gib den Store-Pfad an oder setze `OPENCLAW_CONFIG_PATH` auf eine
+Kopie der Konfiguration ohne `$include`. Restore und `reembed-clean --apply`
+brauchen immer die vollständige Datei.
+
 ## Umschalten mit Delta-Nachzug
 
 Zwischen `ready_to_switch` und `switch` darf weitergeschrieben werden. Das
@@ -168,6 +212,8 @@ Konfigurationsumstellung.
   sie nicht, gibt das Umschalten das Gate frei, die Migration bleibt
   `ready_to_switch` und `switch` endet mit `reembedding_catchup_timeout`. Der
   Aufruf ist wiederholbar; bereits nachgezogene Zeilen werden nicht neu eingebettet.
+  Die Frist gilt für den gesamten Nachzug unter dem Gate, also auch für die
+  Neo-Kandidaten.
 - Sind mehr als `freezeMaxDeltaRows` Zeilen zu holen, endet er mit
   `reembedding_catchup_too_large`: erst `validate --catch-up`, dann erneut
   `switch`. Ändert sich die Quelle während des Nachzugs noch einmal, lautet der
@@ -188,8 +234,31 @@ Konfigurationsumstellung.
   die Sperre dieses Prozesses; der dauerhafte Zustand `switching` wirkt weiter
   über Hooks und Tools.
 - Der Freeze (letzte Delta-Runde) ist auf `freezeMaxMs` begrenzt (5 Minuten).
-  Danach wird das Gate freigegeben und die Kopie holt ungesperrt nach; nach
-  `maxFreezeAttempts` Versuchen endet die Migration mit `source_not_quiescent`.
+  Danach wird das Gate freigegeben und die Kopie holt ungesperrt nach. Nach
+  `maxFreezeAttempts` Versuchen hält sie an. Die Migration bleibt `running` und
+  nennt den Grund: `source_not_quiescent`, `reembedding_writes_pending` oder
+  `maintenance_gate_unavailable`. Kommt die Quelle nie zur Ruhe, lautet er
+  `delta_not_converging`. `run` setzt die Kopie fort, ohne fertige Zeilen neu
+  einzubetten. Ebenso fortsetzbar hält die Kopie nach 24 Stunden Laufzeit an
+  (`deadline_exceeded`) und bei doppelten IDs, die erst nach dem Plan entstanden
+  sind (`reembedding_duplicate_ids`, zuerst bereinigen).
+- Kommen während der Kopie Spalten dazu, etwa nach einem Update, ergänzt der Lauf
+  sie im Ziel.
+- Fällt der Embedding-Anbieter aus (408, 429, 5xx, Verbindungs- oder Zeitfehler),
+  wartet die Kopie bis zu zehn Minuten und beachtet dabei `Retry-After`. Danach
+  hält sie mit `provider_unavailable` an, bei aufgebrauchtem Guthaben sofort mit
+  `provider_quota_exhausted`. Beides setzt `run` fort. Das gilt auch, wenn der
+  Anbieter keine Batches annimmt und die Texte einzeln geschickt werden. Schon
+  gelieferte Vektoren werden dann beim nächsten Versuch weiterverwendet, solange
+  der Prozess läuft. Fehler wie 400, 401, 403
+  oder eine falsche Dimension enden weiter in `failed`.
+- Lässt sich die Kopie, die Quelle oder die Zustandsdatei gerade nicht lesen oder
+  schreiben, etwa bei voller Platte, hält der Lauf mit `target_access_failed`,
+  `source_read_failed` oder `state_access_failed` an. Schaffe Platz und starte
+  `run` erneut. Nach einem Neustart des Gateways wird höchstens ein Block erneut
+  eingebettet. Eine beschädigte Zieltabelle endet in `failed` (`target_damaged`),
+  auch wenn sie erst beim Umschalten auffällt. Dann das Ziel verwerfen und neu
+  planen.
 - Eine Konversation, die in den Freeze fällt, wird nicht verworfen: der Capture
   wartet im Speicher (höchstens 50, bis 15 Minuten) und läuft nach dem Gate. Ein
   Neustart verwirft die Wartenden.
@@ -250,3 +319,9 @@ Die Maschine plant und kopiert auch den Raum `media` (`docs/media-space.md`), ab
 - **Wartungs-Gate:** Es gilt auch für den Medien-Pool, der Worker pausiert während der Kopie.
 - **Kosten:** Die Schätzung rechnet Dateien mal gemessene Zeit je Modalität (CPU: Bild 6,0 bis 7,9 s, Audio 0,8 bis 3,2 s mit starker Streuung). Ein Bild je Anfrage, der Endpunkt ist seriell. Geht der Inhalt an einen externen Host, braucht der Host die Medien-Bestätigung.
 - `openclaw plur1bus media reembed [report|plan|token|run|pause|catchup|cancel|status|switch|switchback|rollback|discard|cleanup]` ist die Oberfläche des Medienraums (Einzelheiten in `docs/media-space.md`). `plur1bus-reembedding` lehnt `space: "media"` weiter ab (`space_not_supported`). Der Lauf endet bei `ready_to_switch`; Umschalten, Rückweg und Verwerfen sind eigene Befehle derselben Oberfläche (Raumregister, Neustart nötig, siehe `docs/media-space.md`); die Karte „Medienraum“ der App bedient alle diese Schritte mit Dialogen und zeigt den Zustand lesend auch auf der SSR-Seite. Zeilen, die beim Einbetten dauerhaft scheitern (`embed_failed`), bleiben wie die ohne Kopie im alten Raum und stehen im Bericht; ein Ausfall des Endpunkts bricht den Lauf nie über eine Zeile ab.
+
+### Wartung bestehender Tabellen
+
+Ohne Pfad wählt `scripts/migrate-missing-columns.mjs` den aktiven Schreibpfad aus der Konfiguration. Die Prüfung verwendet dieselben nachrüstbaren Felder wie das Öffnen einer Texttabelle. Verwaltungsordner werden ausgelassen. Einem Agentenverzeichnis ohne Tabelle folgt eine Fehlermeldung. Bei einem Probelauf für Neo-Arbeitsbereiche bleiben alte temporäre Dateien erhalten. Eine ungültige Vektorkomponente stoppt die Übernahme vor dem Umschreiben des betroffenen Arbeitsbereichs.
+
+Beim Schließen einer Registrierung hält die Engine ihre Hintergrundarbeit an und wartet innerhalb des Zeitbudgets auf laufende Speicheroperationen. Nach dem Abschluss entfällt die Zeitwarnung. Für positive Scheduler-Grenzen unter eins gilt der jeweilige Standard. Die Deploy-Prüfung kennzeichnet erfolgreich reparierte Laufzeitdateien mit `FIXED`.

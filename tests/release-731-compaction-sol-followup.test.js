@@ -70,6 +70,7 @@ function memoryRow(id, text, createdAt, overrides = {}) {
     workspaceId: "",
     workspaceKey: "",
     ownerUserId: "",
+    sourceMessageRole: "user",
     epistemicStatus: "trusted",
     ...overrides,
   };

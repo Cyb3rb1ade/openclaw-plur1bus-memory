@@ -185,6 +185,7 @@ function memoryRow(id, text, createdAt, overrides = {}) {
     status: "active",
     category: "workspace_rule",
     origin: "dm",
+    sourceMessageRole: "user",
     epistemicStatus: "trusted",
     retrievalCount: 3,
     ...overrides,

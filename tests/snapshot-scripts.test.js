@@ -1,11 +1,12 @@
 import { strict as assert } from "node:assert";
 import { execSyncBounded } from "./helpers/run-sync.js";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { test } from "node:test";
 import { makeTempDir } from "./helpers/temp-dir.js";
 import { fileURLToPath } from "node:url";
+import { snapshotWriterRoots } from "../lib/store-location.js";
 
 const SCRIPT_DIR = fileURLToPath(new URL("../scripts/", import.meta.url));
 
@@ -26,7 +27,9 @@ const SKIP = !SCRIPTS_PRESENT
     : {};
 
 function makeTempOpenclawHome() {
-  const dir = makeTempDir("plur1bus-snapshot-test-");
+  // Without a configuration the store lies below the home of the user.
+  const dir = join(makeTempDir("plur1bus-snapshot-test-"), ".openclaw");
+  mkdirSync(dir);
   return dir;
 }
 
@@ -57,7 +60,7 @@ test("backup creates snapshot with manifest and skips missing optional paths", S
     writeFileSync(join(home, "memory", "lancedb-namespaced", "test.db"), "data");
 
     const out = runShell(`"${SCRIPT_DIR}/backup-snapshot.sh"`, {
-      env: { ...process.env, OPENCLAW_HOME: home },
+      env: { ...process.env, HOME: dirname(home), OPENCLAW_HOME: home },
       encoding: "utf8",
     });
 
@@ -96,7 +99,7 @@ test("backup skips symlinks", SKIP, () => {
     );
 
     runShell(`"${SCRIPT_DIR}/backup-snapshot.sh"`, {
-      env: { ...process.env, OPENCLAW_HOME: home },
+      env: { ...process.env, HOME: dirname(home), OPENCLAW_HOME: home },
       encoding: "utf8",
     });
 
@@ -119,7 +122,7 @@ test("restore dry-run by default", SKIP, () => {
     writeFileSync(join(home, "memory", "lancedb-namespaced", "old.db"), "old");
 
     runShell(`"${SCRIPT_DIR}/backup-snapshot.sh"`, {
-      env: { ...process.env, OPENCLAW_HOME: home },
+      env: { ...process.env, HOME: dirname(home), OPENCLAW_HOME: home },
       encoding: "utf8",
     });
 
@@ -132,7 +135,7 @@ test("restore dry-run by default", SKIP, () => {
 
     // Dry-run restore
     const out = runShell(`"${SCRIPT_DIR}/restore-snapshot.sh" "${snapshotPath}"`, {
-      env: { ...process.env, OPENCLAW_HOME: home },
+      env: { ...process.env, HOME: dirname(home), OPENCLAW_HOME: home },
       encoding: "utf8",
     });
 
@@ -154,7 +157,7 @@ test("restore with --confirm restores files", SKIP, () => {
     writeFileSync(join(home, "memory", "lancedb-namespaced", "old.db"), "original");
 
     runShell(`"${SCRIPT_DIR}/backup-snapshot.sh"`, {
-      env: { ...process.env, OPENCLAW_HOME: home },
+      env: { ...process.env, HOME: dirname(home), OPENCLAW_HOME: home },
       encoding: "utf8",
     });
 
@@ -167,7 +170,7 @@ test("restore with --confirm restores files", SKIP, () => {
 
     // Live restore
     runShell(`"${SCRIPT_DIR}/restore-snapshot.sh" --confirm "${snapshotPath}"`, {
-      env: { ...process.env, OPENCLAW_HOME: home },
+      env: { ...process.env, HOME: dirname(home), OPENCLAW_HOME: home },
       encoding: "utf8",
     });
 
@@ -185,7 +188,7 @@ test("restore creates safety backup before live restore", SKIP, () => {
     writeFileSync(join(home, "memory", "lancedb-namespaced", "old.db"), "original");
 
     runShell(`"${SCRIPT_DIR}/backup-snapshot.sh"`, {
-      env: { ...process.env, OPENCLAW_HOME: home },
+      env: { ...process.env, HOME: dirname(home), OPENCLAW_HOME: home },
       encoding: "utf8",
     });
 
@@ -198,7 +201,7 @@ test("restore creates safety backup before live restore", SKIP, () => {
 
     // Live restore
     runShell(`"${SCRIPT_DIR}/restore-snapshot.sh" --confirm "${snapshotPath}"`, {
-      env: { ...process.env, OPENCLAW_HOME: home },
+      env: { ...process.env, HOME: dirname(home), OPENCLAW_HOME: home },
       encoding: "utf8",
     });
 
@@ -225,7 +228,7 @@ test("restore rejects invalid snapshot path", SKIP, () => {
     let threw = false;
     try {
       runShell(`"${SCRIPT_DIR}/restore-snapshot.sh" "${evilDir}"`, {
-        env: { ...process.env, OPENCLAW_HOME: home },
+        env: { ...process.env, HOME: dirname(home), OPENCLAW_HOME: home },
         encoding: "utf8",
       });
     } catch (e) {
@@ -249,7 +252,7 @@ test("restore rejects snapshot without manifest", SKIP, () => {
     let threw = false;
     try {
       runShell(`"${SCRIPT_DIR}/restore-snapshot.sh" "${badSnapshot}"`, {
-        env: { ...process.env, OPENCLAW_HOME: home },
+        env: { ...process.env, HOME: dirname(home), OPENCLAW_HOME: home },
         encoding: "utf8",
       });
     } catch (e) {
@@ -260,4 +263,87 @@ test("restore rejects snapshot without manifest", SKIP, () => {
   } finally {
     cleanup(home);
   }
+});
+
+/** A state directory, its environment and a plugin configuration. */
+function configuredHome(config, env = (state) => ({ OPENCLAW_HOME: state })) {
+  const state = makeTempOpenclawHome();
+  writeFileSync(join(state, "openclaw.json"), JSON.stringify({ plugins: { entries: { "memory-lancedb-namespaced": { config } } } }));
+  const { OPENCLAW_HOME: _home, OPENCLAW_STATE_DIR: _state, OPENCLAW_CONFIG_PATH: _config, OPENCLAW_PROFILE: _profile, ...inherited } = process.env;
+  const options = { env: { ...inherited, HOME: dirname(state), ...env(state) }, encoding: "utf8" };
+  const snapshots = () => (existsSync(join(state, ".snapshots")) ? readdirSync(join(state, ".snapshots")).filter(name => name.startsWith("plur1bus-")) : []);
+  return {
+    state,
+    snapshots,
+    backup: () => {
+      runShell(`"${SCRIPT_DIR}/backup-snapshot.sh"`, options);
+      return join(state, ".snapshots", snapshots()[0]);
+    },
+    restore: snapshot => runShell(`"${SCRIPT_DIR}/restore-snapshot.sh" --confirm "${snapshot}"`, options),
+  };
+}
+
+const GENERATION = { activeGeneration: "g1", fingerprintId: "f1", dimensions: 3 };
+const generationManifest = ({ activeGeneration: generation, fingerprintId, dimensions }) => JSON.stringify({ generation, fingerprintId, dimensions });
+
+const LAYOUTS = {
+  "flat store outside the state directory": { writer: [] },
+  "named store with a generation": { config: { namespaces: { activeWriteNamespace: "team" }, reembedding: GENERATION }, writer: ["generations", "g1", "team"] },
+  "store behind a link, OPENCLAW_HOME as the home of the host": { link: true, writer: [], env: state => ({ OPENCLAW_HOME: dirname(state) }) },
+  "store named relative to OPENCLAW_STATE_DIR": { baseDbPath: "data/store", writer: [], env: state => ({ OPENCLAW_STATE_DIR: state }) },
+};
+for (const [name, { config = {}, writer, link = false, baseDbPath, env }] of Object.entries(LAYOUTS)) {
+  test(`N56-A-3 saves and restores the configured store: ${name}`, SKIP, () => {
+    const outside = makeTempDir("plur1bus-snapshot-store-");
+    const { state, backup, restore } = configuredHome({ ...config, baseDbPath: baseDbPath ?? join(outside, link ? "link" : "store") }, env);
+    const store = baseDbPath ? join(state, baseDbPath) : join(outside, "store");
+    const storeRoot = link ? join(outside, "link") : store;
+    const row = join(store, ...writer, "main", "memories.lance", "row");
+    mkdirSync(dirname(row), { recursive: true });
+    if (link) symlinkSync(store, storeRoot);
+    if (config.reembedding) writeFileSync(join(store, "generations", "g1", "generation.json"), generationManifest(GENERATION));
+    writeFileSync(row, "saved");
+    // A leftover at the old default place must not be taken for the store.
+    mkdirSync(join(state, "memory", "lancedb-namespaced"), { recursive: true });
+    writeFileSync(join(state, "memory", "lancedb-namespaced", "stale"), "stale");
+
+    const snapshot = backup();
+    assert.equal(JSON.parse(readFileSync(join(snapshot, "manifest.json"), "utf8")).storeRoot, storeRoot);
+    const found = snapshotWriterRoots(snapshot, { writerRoot: join(storeRoot, ...writer), storeRoot, stateDir: state })
+      .find(root => existsSync(join(root, "main", "memories.lance")));
+    assert.equal(readFileSync(join(found, "main", "memories.lance", "row"), "utf8"), "saved");
+
+    writeFileSync(row, "changed");
+    writeFileSync(join(store, "later"), "later");
+    restore(snapshot);
+    assert.equal(readFileSync(row, "utf8"), "saved");
+    assert.equal(existsSync(join(store, "later")), false);
+    assert.equal(readFileSync(join(state, "memory", "lancedb-namespaced", "stale"), "utf8"), "stale");
+    if (link) assert.equal(lstatSync(storeRoot).isSymbolicLink(), true);
+  });
+}
+
+test("N56-A-3 a backup without a store fails and leaves no snapshot", SKIP, () => {
+  const { state, backup, snapshots } = configuredHome({ baseDbPath: "missing/store" });
+  mkdirSync(join(state, "memory", "lancedb-namespaced"), { recursive: true });
+  assert.throws(backup, error => {
+    assert.equal(error.status, 1);
+    assert.ok(String(error.stderr).includes(`no store at ${join(state, "missing", "store")}`), String(error.stderr));
+    return true;
+  });
+  assert.deepEqual(snapshots(), []);
+});
+
+test("N56-A-3 a snapshot of 7.29.3 is restored and accepted as before", SKIP, () => {
+  const { state, restore } = configuredHome({});
+  const snapshot = join(state, ".snapshots", "plur1bus-20260101-120000");
+  const live = join(state, "memory", "lancedb-namespaced");
+  for (const [root, text] of [[join(snapshot, "memory", "lancedb-namespaced"), "saved"], [live, "changed"]]) {
+    mkdirSync(join(root, "main", "memories.lance"), { recursive: true });
+    writeFileSync(join(root, "main", "memories.lance", "row"), text);
+  }
+  writeFileSync(join(snapshot, "manifest.json"), JSON.stringify({ createdAt: "20260101-120000", openclawHome: state, savedCount: 1 }));
+  assert.ok(snapshotWriterRoots(snapshot, { writerRoot: live, storeRoot: live, stateDir: state }).some(root => existsSync(join(root, "main", "memories.lance"))));
+  restore(snapshot);
+  assert.equal(readFileSync(join(live, "main", "memories.lance", "row"), "utf8"), "saved");
 });

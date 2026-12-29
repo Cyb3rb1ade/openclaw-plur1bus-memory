@@ -25,4 +25,26 @@ describe("resolveCurationRecord", () => {
     assert.equal(newest.status, "promoted");
     rmSync(dir, { recursive: true, force: true });
   });
+
+  it("N26-2-3 routes BehaviorCard resolutions to behavior-cards.jsonl without polluting memory-candidates.jsonl", () => {
+    const dir = makeTempDir("curation-beh-");
+    try {
+      const store = createNeoStore(dir, "default");
+      const beh = {
+        id: "22222222-2222-4222-8222-222222222222",
+        status: "conflict",
+        statement: "Prefer concise summaries",
+        category: "communication_style",
+      };
+      store.appendBehaviorCards([beh]);
+      const out = resolveCurationRecord(store, beh, "drop", { authorized: true });
+      assert.equal(out.ok, true);
+      assert.equal(out.status, "demoted");
+      const newestBeh = store.maintenance.readBehaviorCards(50).filter((row) => row.id === beh.id).at(-1);
+      assert.equal(newestBeh.status, "demoted");
+      assert.equal(store.maintenance.readCandidates(50).filter((row) => row.id === beh.id).length, 0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

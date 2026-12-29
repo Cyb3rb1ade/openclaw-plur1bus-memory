@@ -18,7 +18,7 @@ function fixture(t) {
     for (const r of Object.values(state.jobRateLimits || {})) r.lastRunAt = 0;
     mutate(state); writeFileSync(path, JSON.stringify(state));
   };
-  return { dir, rows, options, next, run: (extra) => runSkillMiner(db, "a", { ...options, ...extra }) };
+  return { db, dir, rows, options, next, run: (extra) => runSkillMiner(db, "a", { ...options, ...extra }) };
 }
 
 for (const failure of ["timeout", "transport", "malformed", "empty", "incomplete"]) {
@@ -52,6 +52,12 @@ for(const changed of ["text","trust","model","policy"])test(`reconsiders a negat
   if(changed==="trust")f.rows[0].epistemicStatus="corroborated";
   const extra=changed==="model"?{llmCfg:{model:"model-b"}}:changed==="policy"?{minConfidence:0.8}:{};
   await f.run({callLlm,...extra});assert.equal(calls,2);
+});
+
+test("an agent named like an object property has no model of its own", async t=>{
+  const f=fixture(t);let calls=0;const callLlm=async()=>{calls++;return negative;};
+  const run=model=>runSkillMiner(f.db,"constructor",{...f.options,llmCfg:{model,agentModels:{}},callLlm});
+  await run("model-a");f.next();await run("model-b");assert.equal(calls,2);
 });
 
 test("ignores unversioned historical cache entries without deleting them",async t=>{

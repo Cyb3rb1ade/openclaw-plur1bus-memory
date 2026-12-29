@@ -456,7 +456,8 @@ describe("2026 WebUI Redesign: SSR bug fixes and visual workspace", () => {
     // Exact DASHBOARD_SETTINGS count parity
     const settingForms = html.match(/name="action" value="setting\.set"/g) || [];
     // 7.25.4: guarded switches need operator.admin; the HTTP page has no admin scope and renders them locked, without a form.
-    assert.equal(settingForms.length, DASHBOARD_SETTINGS.filter((setting) => setting.guarded !== true).length);
+    // A fixed setting has only one allowed value and no form either.
+    assert.equal(settingForms.length, DASHBOARD_SETTINGS.filter((setting) => setting.guarded !== true && setting.fixed !== true).length);
     assert.ok(DASHBOARD_SETTINGS.some((setting) => setting.guarded === true));
     assert.match(html, /class="setting-row is-guarded"/);
     assert.match(html, /Needs operator\.admin[^<]*Braucht operator\.admin/);

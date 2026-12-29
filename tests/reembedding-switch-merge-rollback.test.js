@@ -10,6 +10,7 @@ import {
   JINA_EMBEDDING_PROFILE,
   JINA_V5_NANO_EMBEDDING_PROFILE,
 } from "../lib/providers/local-model-artifacts.js";
+import { LocalTransformersEmbeddingProvider } from "../lib/providers/embedding-local-transformers.js";
 import {
   createOpenClawEmbeddingSelectionMutator,
   createOpenClawEmbeddingSelectionReader,
@@ -234,6 +235,7 @@ describe("switching back to the previous generation (7.27.0)", () => {
     const broken = createReembeddingSwitchRuntime({
       stateStore, maintenanceGate: gate, now: () => 1_000,
       mutateSelection: async () => { throw new Error("write failed"); },
+      readActiveSelection: async () => ({ generation: "generation-target" }),
     });
     await assert.rejects(broken.rollbackSwitch({ id: "migration-0001", acknowledgeLostWrites: true }), /write failed/);
     const record = stateStore.get("migration-0001");
@@ -250,6 +252,30 @@ describe("switching back to the previous generation (7.27.0)", () => {
     assert.equal(done.error.code, "rollback_not_activated");
     await recovery.shutdown();
   });
+
+  for (const [name, after] of [
+    ["already names the source", () => ({ generation: null })],
+    ["cannot be read", () => { throw new Error("config unreadable"); }],
+    ["names a third generation", () => ({ generation: "generation-other" })],
+  ]) {
+    it(`N56-C-4: a rollback write that fails while the config ${name} is not reported as completed; the next start decides`, async () => {
+      await completedRecord(stateStore);
+      let written = false;
+      const runtime = createReembeddingSwitchRuntime({
+        stateStore, maintenanceGate: gate, now: () => 1_000,
+        mutateSelection: async () => { written = true; throw new Error("post-commit failure"); },
+        readActiveSelection: async () => (written ? after() : { generation: "generation-target" }),
+      });
+      await assert.rejects(runtime.rollbackSwitch({ id: "migration-0001", acknowledgeLostWrites: true }), /post-commit failure/);
+      const record = stateStore.get("migration-0001");
+      assert.equal(record.state, "rolling_back");
+      assert.deepStrictEqual(record.error, { code: "rollback_config_mutation_failed", rollbackRestored: false });
+
+      const recovery = recoveryFor({ mutations: [], active: null });
+      assert.equal((await recovery.start()).state, "rolled_back");
+      await recovery.shutdown();
+    });
+  }
 });
 
 describe("recovery reads the persisted selection (7.27.0)", () => {
@@ -320,6 +346,18 @@ describe("merged embedding block reproduces the selection's fingerprint (7.27.0)
       assert.equal(merged.local.cacheDir, "/tmp/models");
     });
   }
+
+  it("N57-C-3: a batch size set for EmbeddingGemma 2 keeps no other local model from starting and is there again after the way back", () => {
+    const gemma = { provider: "local-transformers", local: { model: EMBEDDINGGEMMA2_EMBEDDING_PROFILE.model, dtype: "q4", maxTokens: 256, maxBatchSize: 4, cacheDir: "/tmp/models" } };
+    const start = (embedding) => new LocalTransformersEmbeddingProvider(normalizeEmbeddingConfig(embedding).local);
+    for (const { model } of profiles.filter((profile) => profile !== EMBEDDINGGEMMA2_EMBEDDING_PROFILE)) {
+      const switched = mergeEmbeddingSelection({ fingerprint: fingerprintOf({ provider: "local-transformers", local: { model } }) }, gemma);
+      assert.deepEqual([switched.local.dtype, switched.local.maxTokens], [undefined, undefined], "dtype and token cap belong to the old space");
+      assert.deepEqual([start(switched).model, start(switched).maxBatchSize], [model, undefined]);
+      const back = mergeEmbeddingSelection({ fingerprint: fingerprintOf(gemma) }, switched);
+      assert.deepEqual([start(back).profile.dtype, start(back).maxTokens, start(back).maxBatchSize], ["q4", 256, 4]);
+    }
+  });
 
   it("local target with an explicit token cap keeps it", () => {
     const fingerprint = fingerprintOf({ provider: "local-transformers", local: { model: E5_EMBEDDING_PROFILE.model, maxTokens: 256 } });

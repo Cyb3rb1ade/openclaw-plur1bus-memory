@@ -53,7 +53,7 @@ test("set-custom stores a validated provider, holds the new state itself and bin
   assert.equal(snapshot.route, "custom", "auto falls to a configured address when nothing else is available");
   assert.equal(snapshot.uses.chunking.reason, "egress-blocked");
 
-  assert.deepEqual(await controller.applyAdmin({ operation: "provider", provider: "custom" }, writer), { ok: true, code: "provider" });
+  assert.deepEqual(await controller.applyAdmin({ operation: "provider", provider: "custom" }, writer), { ok: true, code: "provider", route: "custom" });
   snapshot = controller.snapshot().decision;
   assert.equal(snapshot.route, "custom");
   assert.equal(snapshot.external, true);
