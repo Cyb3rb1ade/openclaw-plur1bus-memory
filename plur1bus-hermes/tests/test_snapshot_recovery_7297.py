@@ -1,4 +1,5 @@
 """Real, disposable LanceDB and SQLite fixtures for deletion-safe offline restore."""
+from contextlib import closing
 from pathlib import Path
 import json
 import shutil
@@ -197,7 +198,8 @@ def test_included_media_purge_and_archive_expiry_survive_restore(tmp_path):
     lost = add(b"gone", 101)
     kept = add(b"still here")
     dbpath = next(root.rglob("media.sqlite3"))
-    with sqlite3.connect(dbpath) as db:
+    # Commit and close before the offline restore moves the whole root on Windows.
+    with closing(sqlite3.connect(dbpath)) as db, db:
         db.execute("CREATE TABLE IF NOT EXISTS rebuild_plan (id TEXT)")
         db.execute("CREATE TABLE IF NOT EXISTS rebuild_vectors (id TEXT)")
         for table in ("rebuild_plan", "rebuild_vectors"):
@@ -209,7 +211,7 @@ def test_included_media_purge_and_archive_expiry_survive_restore(tmp_path):
     add(b"created after snapshot")
     restore(root, dest)
     assert [r["id"] for r in store.recent(100, 10)] == [kept]
-    with sqlite3.connect(dbpath) as db:
+    with closing(sqlite3.connect(dbpath)) as db, db:
         assert db.execute("SELECT COUNT(*) FROM archive").fetchone()[0] == 0
         assert db.execute("SELECT COUNT(*) FROM audit WHERE operation='purge'").fetchone()[0] == 1
         for table in ("rebuild_plan", "rebuild_vectors"):

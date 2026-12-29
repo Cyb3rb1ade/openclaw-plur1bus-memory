@@ -267,17 +267,24 @@ def _registry_file(base_dir: Path, agent_id: str) -> Path:
 
 
 def _regular_file(info):
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or getattr(info, "st_file_attributes", 0) & 0x400):
         raise ValueError("unsafe tombstone registry file")
     return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size
 
 
-def _registry_text(path: Path) -> str:
+def _registry_text(path: Path, *, initial=None) -> str:
     """Keep CRLF bytes intact so quarantine truncates only the torn record."""
+    path_version = _regular_file(path.lstat() if initial is None else initial)
     with os.fdopen(fcntl.open_existing(path), "rb") as source:
-        version = _regular_file(os.fstat(source.fileno()))
+        opened = os.fstat(source.fileno())
+        version = _regular_file(opened)
         text = source.read().decode("utf-8")
-        if version != _regular_file(path.lstat()):
+        # Windows may report creation time for path ctime and change time for a
+        # handle. Compare revisions within each source and identity across them.
+        current = path.lstat()
+        if (path_version != _regular_file(current) or not os.path.samestat(opened, current)
+                or version != _regular_file(os.fstat(source.fileno()))):
             raise ValueError("tombstone registry changed during read")
         return text
 
@@ -420,13 +427,14 @@ def _registry_result(classified: dict[str, Any]) -> dict[str, Any]:
 
 
 def _classify_registry_cached(file: Path, agent_id: str) -> dict[str, Any]:
-    revision = (*_regular_file(file.lstat()), agent_id)
+    initial = file.lstat()
+    revision = (*_regular_file(initial), agent_id)
     key = str(file)
     cached = _registry_cache.get(key)
     if cached and cached[0] == revision:
         _registry_cache.move_to_end(key)
         return cached[1]
-    classified = _classify_registry_text(_registry_text(file), agent_id)
+    classified = _classify_registry_text(_registry_text(file, initial=initial), agent_id)
     _registry_cache[key] = (revision, classified)
     _registry_cache.move_to_end(key)
     while len(_registry_cache) > _REGISTRY_CACHE_LIMIT:

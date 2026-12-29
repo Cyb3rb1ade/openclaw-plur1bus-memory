@@ -23,7 +23,7 @@ HERMES_REVIEWED_BLOBS = {
     "plur1bus-hermes/src/plur1bus_hermes/critical_review.py": "75dca960a84e46f7b9750f441e90d9004eecb262",
     "plur1bus-hermes/src/plur1bus_hermes/episode_narrative.py": "15a4b329b376b6d04b5a6654a96a3c9c31d87be1",
     "plur1bus-hermes/src/plur1bus_hermes/restore_guard.py": "ab16366ad9dcee045432d1fbf42af5a6069f55ba",
-    "plur1bus-hermes/src/plur1bus_hermes/tombstone.py": "308052e59238acd691aaf5239a1366043ec97007",
+    "plur1bus-hermes/src/plur1bus_hermes/tombstone.py": "881dcdc5ae6b841f602ab4b5545ea01d22131da9",
     "plur1bus-hermes/src/plur1bus_hermes/valid_time.py": "39bdd51ebdcab71b5e311d939250b5f01702b203",
     # Scheduled jobs per card. Covered by test_scheduled_card_jobs_7295.
     "plur1bus-hermes/src/plur1bus_hermes/obsidian_maintenance.py": "012a2a50655ba580fd550537cea7d9cd8af24b4d",

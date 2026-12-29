@@ -92,7 +92,9 @@ def changed_notes(workspace: Path, previous: dict, limit: int = 100, *,
                 if (path.suffix.lower() != ".md" or not filters.included(parts)
                         or not entry.is_file(follow_symlinks=False)):
                     continue
-                if entry.stat(follow_symlinks=False).st_nlink != 1:
+                # Windows DirEntry metadata reports zero links even for an ordinary note.
+                # Ask the path itself, then recheck the opened file in read_existing.
+                if path.lstat().st_nlink != 1:
                     result.unreadable += 1
                     continue
                 data = _read_source(workspace, relative.as_posix())
