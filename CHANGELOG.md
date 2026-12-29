@@ -7,6 +7,16 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+## [7.29.7] — 2026-12-28
+
+### Behoben
+
+- **Abendprüfung nach dem Update** – Nach dem Update von 7.29.3 oder älter meldete die Abendprüfung jeden Tag einen Fehlschlag, weil es für die früher erzeugten Dateien im Vault keinen Schreibbeleg gab. PLUR1BUS übernimmt solche Dateien jetzt von selbst, sobald es sie das nächste Mal schreibt: Dashboards, Datensätze, Projekt-Hubs, Berichte in Markdown und `commands.md`. Voraussetzung ist, dass der erzeugte Block noch zu seiner Prüfsumme passt. Eigene Felder und eigener Text bleiben erhalten, nur `commands.md` wird ganz ersetzt. Vorher legt PLUR1BUS eine Kopie des Originals unter `<baseDbPath>/.plur1bus-authority/legacy-exports/` ab; ohne Kopie wird nichts ersetzt. Dateien mit geändertem Block, Kommentaren oder eigenen Zeilen in den verwalteten Feldern bleiben unberührt (eigene Einträge in verwalteten Listen wie `sourceRefs` werden wie Werte ersetzt), `/plur1bus obsidian doctor` nennt sie. Alles andere muss niemand mehr von Hand verschieben. Erinnerungen sind nicht betroffen.
+
+### Geändert
+
+- **Abendnachricht** – Die geplante Abendprüfung schreibt nur noch, wenn im neuesten Paket der letzten 24 Stunden Vorschläge offen sind, und dann einen Satz mit dem passenden Befehl. Schreibkonflikte und Fehler stehen im Log und unter `/plur1bus obsidian doctor`. Dateien, die PLUR1BUS absichtlich nicht anfasst, lassen den Lauf nicht mehr fehlschlagen. Der ausführliche Bericht liegt weiter im Vault. `/plur1bus evening` zeigt die Übersicht wie bisher, aber ohne Schreibbilanz.
+
 ## [7.29.6] — 2026-12-27
 
 ### Behoben

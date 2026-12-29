@@ -148,10 +148,13 @@ describe("N66-B-1 records of the other agent in a chat reply", () => {
   });
 });
 
+/** 7.29.7 takes over only what nobody edited. */
+const edited = (block) => block.replace("Text", "Text!");
+
 describe("N66-B-1 derived records of 7.29.3, which all name main as their agent", () => {
-  /** What an analysis of 7.29.3 left behind. It named no files for a memory without a note. */
+  /** What an analysis of 7.29.3 left behind, edited since, so it is not taken over. It named no files for a memory without a note. */
   const legacy = (vault, id, sourceRefs = []) => writeFileSync(join(makeFolder(vault, "plur1bus/records/impact-analysis"), `${id}.md`),
-    `---\nplur1bus_type: impact_analysis\nplur1bus_id: ${id}\nstatus: proposal_only\nagentId: main\n${sourceRefs.length ? `sourceRefs:\n${sourceRefs.map((ref) => `  - ${ref}\n`).join("")}` : ""}---\n${buildManagedBlock({ id: `record-${id}`, body: "Text" })}\n`);
+    `---\nplur1bus_type: impact_analysis\nplur1bus_id: ${id}\nstatus: proposal_only\nagentId: main\n${sourceRefs.length ? `sourceRefs:\n${sourceRefs.map((ref) => `  - ${ref}\n`).join("")}` : ""}---\n${edited(buildManagedBlock({ id: `record-${id}`, body: "Text" }))}\n`);
   const names = (reply) => JSON.parse(reply).warnings.flatMap(({ files }) => files ?? []).filter((path) => path.startsWith("records/impact-analysis/")).sort();
   const path = (id) => `records/impact-analysis/${id}.md`;
 
@@ -207,11 +210,11 @@ describe("N66-B-1 derived records of 7.29.3, which all name main as their agent"
 
 describe("N66-B-N1 statements of users from 7.29.3, which all name main as their agent", () => {
   /** A file of `records rebuild` in 7.29.3. It knew the agent of an answer, but not of what the user had said. */
-  const statement = (vault, id, text, { agent = "main", trust = "user_asserted", collection = "memory-candidates", createdAt = "2026-12-20T10:00:00.000Z" } = {}) => writeFileSync(join(makeFolder(vault, "plur1bus/records", collection), `${id}.md`),
+  const statement = (vault, id, text, { agent = "main", trust = "user_asserted", collection = "memory-candidates", createdAt = "2026-12-20T10:00:00.000Z", unedited = false } = {}) => writeFileSync(join(makeFolder(vault, "plur1bus/records", collection), `${id}.md`),
     `---\nagentId: ${agent}\nauthoritative: false\ncreatedAt: ${createdAt}\nplur1bus_id: ${id}\nplur1bus_type: ${collection.slice(0, -1).replace("-", "_")}\nscope: dashboard_only\nstatus: active\nstoredBy: \ntrustLevel: ${trust}\n---\n`
-    + `${buildManagedBlock({ id: `record-${id}`, version: "4.2.18", attrs: { type: "memory_candidate" }, body: `# ${text}\n\n> Generated PLUR1BUS dashboard record. This mirror is not authoritative memory.\n\n## Summary\n\n${text}\n\n## Evidence\n\n- No evidence attached.\n\n## Proposal Status\n\n- Status: active\n` })}\n`);
+    + `${buildManagedBlock({ id: `record-${id}`, version: "4.2.18", attrs: { type: "memory_candidate" }, body: `# ${text}\n\n> Generated PLUR1BUS dashboard record. This mirror is not authoritative memory.\n\n## Summary\n\n${text}\n\n## Evidence\n\n- No evidence attached.\n\n## Proposal Status\n\n- Status: active\n` }).replace("No evidence", unedited ? "No evidence" : "No own evidence")}\n`);
   const finding = (vault, collection, id, sourceRefs = []) => writeFileSync(join(makeFolder(vault, "plur1bus/records", collection), `${id}.md`),
-    `---\nplur1bus_type: ${collection === "tasks" ? "task" : collection.replace("-", "_")}\nplur1bus_id: ${id}\nstatus: pending\nagentId: main\nsourceRefs:\n${sourceRefs.map((ref) => `  - ${ref}\n`).join("")}---\n${buildManagedBlock({ id: `record-${id}`, body: "Text" })}\n`);
+    `---\nplur1bus_type: ${collection === "tasks" ? "task" : collection.replace("-", "_")}\nplur1bus_id: ${id}\nstatus: pending\nagentId: main\nsourceRefs:\n${sourceRefs.map((ref) => `  - ${ref}\n`).join("")}---\n${edited(buildManagedBlock({ id: `record-${id}`, body: "Text" }))}\n`);
   const file = (id) => `records/memory-candidates/${id}.md`;
   const named = (reply) => JSON.parse(reply).warnings.flatMap(({ files }) => files ?? []).filter((path) => path.startsWith("records/")).sort();
   /** What each command shows of the records, and how many it left out. */
@@ -249,6 +252,23 @@ describe("N66-B-N1 statements of users from 7.29.3, which all name main as their
     statement(vault, CARD, "Ich sollte nachfragen", { ...oldReflection, collection: "sources" });
     const links = JSON.parse(await obsidian("eva", "links suggest"));
     assert.deepEqual([links.suggestions.map(({ target }) => target).sort(), links.withheld], [[CARD, "neo-1", "neo-2", "neo-3"], undefined]);
+  });
+
+  it("7.29.7 are taken over in a shared vault only by the agent whose statement it is", async (t) => {
+    const { obsidian, remember, vault } = await setup(t);
+    const read = (id) => readFileSync(join(vault, "plur1bus", file(id)), "utf8");
+    for (const agent of ["main", "eva"]) {
+      statement(vault, `neo-${agent}`, `Aussage an ${agent}`, { unedited: true });
+      remember(agent, `neo-${agent}`, `Aussage an ${agent}`);
+    }
+    const before = read("neo-eva");
+    for (const command of ["records rebuild", "links suggest", "provenance build", "impact analyze all"]) await obsidian("main", command);
+    assert.equal(read("neo-eva"), before, "main leaves Eva's file alone");
+    assert.match(read("neo-main"), /^target:/m);
+    assert.doesNotMatch(await obsidian("main", "links suggest"), /neo-eva/);
+    await obsidian("eva", "records rebuild");
+    assert.match(read("neo-eva"), /^agentId: eva$/m);
+    assert.match(read("neo-main"), /^agentId: main$/m);
   });
 
   it("the card of an old reflection belongs to nobody in a shared vault, the one of a reaction to the agent it names", async (t) => {

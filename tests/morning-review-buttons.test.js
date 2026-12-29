@@ -2806,7 +2806,26 @@ test("R11-W15 evening command propagates report conflicts without exposing the r
   const reply = await run();
   assert.deepEqual(reply.reviewRun, { ok: false, code: "evening_write_failed" });
   assert.doesNotMatch(reply.text, /private note/);
-  assert.match(reply.text, /Bericht/);
+  assert.match(reply.text, /^Die Abendprüfung konnte nicht alles speichern\. Deine Erinnerungen sind davon nicht betroffen\./);
+  const scheduled = await f.run(["evening-review"], { scheduledReview: true });
+  assert.equal(scheduled.text, "NO_REPLY");
+  assert.deepEqual(scheduled.reviewRun, { ok: false, code: "evening_write_failed" });
+});
+
+test("7.29.7 a scheduled evening is silent unless today's proposals are open", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 11, 12) });
+  const f = fixture(), logs = [];
+  const evening = () => f.run(["evening-review"], { scheduledReview: true, logger: { warn: line => logs.push(line) } });
+  assert.equal((await evening()).text, "NO_REPLY");
+  await f.morning([proposal("medium"), proposal("medium", { target: "note-b.md" })]);
+  mkdirSync(join(f.vaultPath, "plur1bus/dashboards"), { recursive: true });
+  writeFileSync(join(f.vaultPath, "plur1bus/dashboards/tasks.md"), "private dashboard");
+  const reply = await evening();
+  assert.equal(reply.text, "Heute sind noch 2 Vorschläge offen. Ansehen und entscheiden: /plur1bus review show");
+  assert.deepEqual(reply.reviewRun, { ok: true }, "a file left alone on purpose is no failed run");
+  assert.deepEqual(logs, ["plur1bus review[reviewer]: evening left files unchanged records=0 dashboards=1 report=0 cleanup=0; see /plur1bus obsidian doctor"]);
+  t.mock.timers.tick(day);
+  assert.equal((await evening()).text, "NO_REPLY", "an older package is not announced again");
 });
 
 test("U3-4 a repeated confirmation preserves a legacy bundle and its snooze", async t => {
@@ -3502,11 +3521,11 @@ test("V5-4 a failed dashboard refresh preserves evening warnings and read-only b
   mkdirSync(join(root, "records/decisions"), { recursive: true });
   writeFileSync(join(root, "records/decisions/old.md"), "---\nplur1bus_id: old\nstatus: pending\ncreatedAt: 2001-02-03\n---\n");
   const reply = await f.run(["evening-review"]);
-  assert.deepEqual(reply.reviewRun, { ok: false, code: "evening_write_failed" });
+  assert.deepEqual(reply.reviewRun, { ok: true });
   assert.match(reply.text, /45 Tagen/);
-  for (const id of ids) assert.ok(reply.text.includes("review show " + id), reply.text);
-  assert.doesNotMatch(reply.text, /private dashboard|review (quick)?apply/);
-  assert.match(reply.text, /Dashboards: 1.*\nWelche Dateien PLUR1BUS nicht mehr aktualisiert, zeigt \/plur1bus obsidian doctor\./);
+  for (const id of ids) assert.match(reply.text, new RegExp("review (?:show|apply) " + id));
+  assert.doesNotMatch(reply.text, /private dashboard|review quickapply/);
+  assert.match(reply.text, /^Welche Dateien PLUR1BUS nicht mehr aktualisiert, zeigt \/plur1bus obsidian doctor\./);
   const doctor = JSON.parse((await f.run(["doctor"])).text);
   assert.deepEqual(doctor.warnings.filter(entry => entry.code === "unverified_generated_files").map(entry => [entry.reason, entry.files]),
     [["receipt_missing", ["dashboards/tasks.md"]]]);

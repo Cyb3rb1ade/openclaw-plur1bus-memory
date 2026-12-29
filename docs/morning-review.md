@@ -212,10 +212,12 @@ nennen den Grund und die Quelle. Die Frist für ausstehende Entscheidungen
 beträgt standardmäßig 45 Tage (`deepMaintenance.staleDecisionAfterDays`).
 Sie ist unabhängig vom Paketverfall.
 
-Chat und Markdown kennzeichnen deaktivierte Prüfungen und zählen pro
-Schreibvorgang die neuen oder geänderten Dateien, unveränderte Dateien
-und Konflikte. Ein Konflikt bei den Analysen, den Dashboards oder dem
-Abschlussbericht lässt den Lauf fehlschlagen. Die Einleitung zählt offene
+Chat und Markdown kennzeichnen deaktivierte Prüfungen. Der Bericht im Vault
+zählt pro Schreibvorgang die neuen oder geänderten Dateien, unveränderte
+Dateien und Konflikte. Ein Konflikt bei den Analysen oder den Dashboards
+bedeutet, dass PLUR1BUS eine Datei absichtlich nicht angefasst hat. Er steht
+im Log und lässt den Lauf nicht fehlschlagen. Ein unlesbarer oder gesperrter
+Pfad, ein Konflikt beim Abschlussbericht oder ein Fehler beim Aufräumen schon. Die Einleitung zählt offene
 Punkte aus den geschützten Paketen auch bei abgeschalteter Inhaltsprüfung.
 Die Zahl der geprüften Inhalte steht gesondert in der Tabelle.
 Ein Schreibkonflikt ändert die Zahl der gefundenen Wartungsmängel,
@@ -224,9 +226,13 @@ semantischen Konflikte und Duplikate in Bericht und Chat nicht.
 Sind alle Prüfungen abgeschlossen, bleiben bei einem Schreibfehler
 Warnungen und die `show`-Befehle für offene Pakete sichtbar. Blockiert die
 Tiefenprüfung eine bestehende Freigabe, verweist die Abendmeldung auf
-`review show` statt auf `review apply`. Der Cron meldet
-`evening_write_failed` und liefert die Zusammenfassung ausschließlich bei
-aktiver Zustellung an den bestätigten Telegram-Besitzer. Die Cron-Ausgabe
+`review show` statt auf `review apply`. Das gilt für `/plur1bus evening`.
+
+Der geplante Lauf schreibt nur, wenn im neuesten Paket der letzten 24 Stunden
+Vorschläge auf eine Entscheidung warten: einen Satz mit der Anzahl und
+`/plur1bus review show`, bei aktiver Zustellung an den bestätigten
+Telegram-Besitzer. Sonst bleibt er still. Schlägt er fehl, meldet der Cron
+`evening_write_failed`. Über den Fehler selbst geht keine Nachricht raus. Die Cron-Ausgabe
 bleibt bei `NO_REPLY`.
 
 `/plur1bus obsidian conflicts build` meldet die Zahl der fachlichen Konflikte
@@ -250,15 +256,27 @@ Linkvorschläge (`link-suggestions.md` und `.jsonl`), Wochenberichte samt Index,
 eigene Ergänzungen außerhalb des belegten Blocks erhalten. Bei Datensätzen
 prüft PLUR1BUS zusätzlich die selbst erzeugten YAML-Felder. Ein neuer
 Memory-Verweis wird auch bei identischem Text übernommen. Eigene YAML-Felder
-und Kommentare bleiben erhalten. Geänderte verwaltete Felder und ältere
-Dateien ohne Beleg führen zum Konflikt. Verschiebe diese Dateien bei
+und Kommentare bleiben erhalten. Geänderte verwaltete Felder und Dateien
+ohne Beleg führen zum Konflikt. Verschiebe diese Dateien bei
 Bedarf an einen sicheren Ort, damit der nächste Lauf sie neu anlegen kann.
+
+Dateien aus 7.29.3 oder älter haben noch keinen Beleg. Ist ihr erzeugter Block
+unverändert, übernimmt PLUR1BUS sie beim nächsten Schreiben von selbst. Eigene
+Felder und eigener Text bleiben erhalten. Werte in den Feldern, die PLUR1BUS
+verwaltet, werden wie bisher durch die aktuellen ersetzt. Steht dort ein
+Kommentar oder eine eigene Zeile, bleibt die Datei unberührt. Eigene Einträge
+in einer verwalteten Liste wie `sourceRefs` zählen als Wert und werden ersetzt. Das Original liegt danach als Kopie
+unter `<baseDbPath>/.plur1bus-authority/legacy-exports/<Vault-Prüfwert>/`, mit
+demselben Pfad wie im Vault. `commands.md` hatte früher keine Prüfsumme und
+wird ganz ersetzt, wenn Kopf und Titel passen und keine weitere Überschrift
+folgt. Alte Aufgaben zu fehlenden Feldern übernimmt PLUR1BUS nur ohne eigenen
+Text und ohne eigene Einträge im Kopf, weil es sie nach der Erledigung löscht.
 
 Welche Dateien das betrifft, zeigt `/plur1bus obsidian doctor` unter
 `warnings` mit dem Code `unverified_generated_files`. Nach dem Update von
-7.29.3 oder älter sind das mindestens `commands.md` und die 14 Dashboards,
-dazu früher erzeugte Bases, Linkvorschläge, Wochenberichte, Projekt-Hubs,
-Erklärungen und Datensätze. Verschiebe sie aus dem Review-Ordner.
+7.29.3 oder älter sind das geänderte Dateien sowie früher erzeugte Bases und
+`link-suggestions.jsonl`, die keine eigene Prüfsumme tragen. Verschiebe sie
+aus dem Review-Ordner.
 `commands.md` und die Dashboards legt der nächste automatische Lauf neu
 an, für die übrigen nennt der Eintrag den Befehl. Bei Datensätzen hängt er vom Unterordner ab, etwa `provenance build` für `records/provenance/`. Für Hubs aus mehreren Dateien gilt `project-hub <Thema> --refresh`, für einfache Hub-Dateien `project-hub <Thema>`. Die Chat-Antwort kürzt lange Namenslisten und nennt unter `filesOmitted`, wie viele fehlen. `count` ist immer die volle Anzahl. `ok` wird durch fehlende
 Belege nicht falsch. Bei Hubs, Erklärungen und Datensätzen erkennt der
@@ -267,8 +285,12 @@ YAML-Felder. Ältere Wochenberichte listet er nicht.
 
 Beim Aktualisieren eines Projekt-Hubs ersetzt PLUR1BUS nur den belegten
 Block. Der gesamte YAML-Kopf bleibt erhalten, auch bei Windows-Zeilenenden,
-Kommentaren und verschachtelten Eigenschaften. Ältere Hubs ohne externen
-Beleg bleiben unverändert und werden als Konflikt gemeldet.
+Kommentaren und verschachtelten Eigenschaften. Das gilt auch für ältere Hubs
+ohne Beleg, deren Block unverändert ist. Heißt der Ordner nach heutiger Regel
+anders, etwa bei Leerzeichen im Thema, entsteht ein neuer Hub. Den alten
+Ordner listet der Doctor. Bei Datensätzen, deren ID Leerzeichen oder
+Sonderzeichen enthält, entsteht ebenso eine neue Datei. Die alte bleibt
+liegen, ohne dass der Doctor sie nennt; sie kann gelöscht werden.
 Für bestehende Graph-Blöcke muss genau eine passende Prüfsumme im
 Startmarker stehen. Fehlt sie, bleibt der Block samt eigenen Einträgen erhalten.
 
