@@ -12,6 +12,9 @@ TARGET = "039329d0c74525448190b0bd2ec3ef3551ed168f"
 HERMES_BASE = "34dfd2102a079ec818818aca39dba81134b69d2a"
 # Keep exact Git blob comparisons across native runtime and adapter revisions.
 HERMES_REVIEWED_BLOBS = {
+    # 7.29.7. Verify installed UI hashes and keep the extracted signed app intact.
+    "distribution/tests/test_artifact_entrypoint.py": "fe64987a897fb63cb1bc979210261359fd68a48f",
+    "distribution/verify.py": "5ba8b3eebbdc9d9051a243957596962aa1b6922b",
     # 7.29.7. See docs/audits/hermes-7.29.7-coverage.md for behavior and regression files.
     "plur1bus-controls/src/plur1bus_controls/command_parse.py": "3709f22fb60b90bf0ba96ccd2ca1a77dd294d061",
     "plur1bus-controls/src/plur1bus_controls/confirmations.py": "0ab510307c404ec67e6e46d03474e54e6fc47a08",

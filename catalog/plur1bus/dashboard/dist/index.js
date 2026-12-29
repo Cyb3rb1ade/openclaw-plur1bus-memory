@@ -777,7 +777,7 @@ function mediaFormatHint(identifier, value, fields) {
         })) : React.createElement("p", { className: "pb-empty" }, label("No proposals in this active scope.", "Keine Vorschläge im aktiven Bereich.")))),
 
       reviewed ? React.createElement(Panel, { className: "pb-review" }, React.createElement(Content, null, React.createElement("h2", null, ({ publish: label("Review profile-wide publication", "Veröffentlichung für das gesamte Profil prüfen"), approve: label("Review approval", "Freigabe prüfen"), reject: label("Reject proposal", "Vorschlag ablehnen"), withdraw: label("Withdraw generated skill", "Erstellten Skill zurückziehen"), inspect: label("Mined skill", "Erkannter Skill") })[review.verb]), review.warning ? React.createElement("p", { className: "pb-warning" }, review.warning) : null, React.createElement("dl", null, field("Skill", reviewed.skillName), field("Status", reviewed.status), field(label("Evidence records", "Belege"), Array.isArray(reviewed.evidence) ? reviewed.evidence.length : 0)), React.createElement("h3", null, reviewed.title || label("Untitled proposal", "Vorschlag ohne Titel")), React.createElement("p", null, reviewed.description || label("No description", "Keine Beschreibung")), React.createElement("p", null, reviewed.benefit || ""), React.createElement("pre", { className: "pb-instructions" }, reviewed.instructions || label("No instructions", "Keine Anleitung")), React.createElement("div", { className: "pb-actions" }, React.createElement(Button, { onClick: function () { setReview(null); }, disabled: busy }, label("Cancel", "Abbrechen")), review.verb !== "inspect" ? React.createElement(Button, { onClick: confirm, disabled: busy }, busy ? label("Submitting…", "Wird übermittelt…") : ({ publish: label("Confirm publish", "Veröffentlichung bestätigen"), approve: label("Confirm approval", "Freigabe bestätigen"), reject: label("Confirm rejection", "Ablehnung bestätigen"), withdraw: label("Confirm withdrawal", "Rücknahme bestätigen") })[review.verb]) : null))) : null,
-      data ? React.createElement(ObsidianPanel, { counts: data.obsidian, key: owner }) : null,
+      data ? React.createElement(ObsidianPanel, { counts: data.obsidian, key: "vault:" + owner }) : null,
       data ? React.createElement(Panel, null, React.createElement(Content, null,
         React.createElement("h2", null, label("Decision model", "Entscheidungsmodell")),
         React.createElement("p", null, decisionLabel(data.decision)),
@@ -785,7 +785,7 @@ function mediaFormatHint(identifier, value, fields) {
           openSettings: event => { requestMediaSettings(n => n + 1); jumpTo(event, "pb-features"); },
           call: (verb, payload) => json("/media", { method: "POST", headers: {
             "Content-Type": "application/json", "X-Plur1bus-Confirm": "media-" + verb }, body: JSON.stringify({ verb, payload }) }) }))) : null,
-      data ? React.createElement(SettingsPanel, { key: owner, mediaRequest, settingsEpoch }) : null,
+      data ? React.createElement(SettingsPanel, { key: "settings:" + owner, mediaRequest, settingsEpoch }) : null,
       loading ? React.createElement("p", { className: "pb-loading" }, label("Reading active memory status…", "Speicherstatus wird abgerufen…")) : null,
       React.createElement("footer", { "aria-label": label("PLUR1BUS version", "PLUR1BUS-Version") }, data?.version ? "PLUR1BUS " + data.version + " · Hermes" : label("PLUR1BUS · Version unavailable", "PLUR1BUS · Version nicht verfügbar")));
   }

@@ -11,13 +11,24 @@ import tempfile
 import venv
 import site
 
-from installer import verify_bundle
+from installer import digest, resolve_inside, verify_bundle
 
 
 def verify_entrypoint(bundle):
     """Start the shipped CLI in isolation before importing any artifact code."""
-    subprocess.run([sys.executable, "-I", str(bundle / "installer.py"), "--help"],
+    subprocess.run([sys.executable, "-I", "-B", str(bundle / "installer.py"), "--help"],
                    check=True, timeout=30, capture_output=True, text=True, encoding="utf-8")
+
+
+def verify_installed_interfaces(home, manifest):
+    """Check the web UI and both desktop discovery paths after an actual installation."""
+    for relative in ("plugins/plur1bus/dashboard/dist/index.js", "plugins/plur1bus/dashboard/dist/style.css",
+                     "plugins/plur1bus/dashboard/plugin_api.py", "plugins/plur1bus/dashboard/manifest.json",
+                     "plugins/plur1bus/desktop/plugin.js", "desktop-plugins/plur1bus/plugin.js"):
+        target = resolve_inside(home, relative)
+        expected = manifest["files"].get("payload/" + relative)
+        if not target.is_file() or digest(target.read_bytes()) != expected:
+            raise ValueError("installed interface differs from the bundle: " + relative)
 
 
 def dependency_modules(system, architecture):
@@ -33,7 +44,13 @@ def verify(bundle, executable=None):
     verify_entrypoint(bundle)
     spec = importlib.util.spec_from_file_location("artifact_installer", bundle / "installer.py")
     implementation = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(implementation)
+    # Importing installer.py from a writable test extraction must not modify a signed app.
+    previous = sys.dont_write_bytecode
+    try:
+        sys.dont_write_bytecode = True
+        spec.loader.exec_module(implementation)
+    finally:
+        sys.dont_write_bytecode = previous
     plan_install, apply_install, rollback = implementation.plan_install, implementation.apply_install, implementation.rollback
     with tempfile.TemporaryDirectory(prefix="plur1bus-package-qa-") as directory:
         root = Path(directory).resolve()
@@ -62,6 +79,8 @@ def verify(bundle, executable=None):
         if native_install:
             assert plan["nativeWheels"], "Native package test must install its bundled storage wheels"
         transaction = apply_install(plan, plan["confirmation"], True)
+        verify_installed_interfaces(home, manifest)
+        print("Installed dashboard, profile desktop and shared desktop match the verified bundle.")
         smoke = """
 import sys, importlib, json
 from pathlib import Path
@@ -95,7 +114,7 @@ print('Installed wheel import and real LanceDB capture/recall passed (stub embed
                         str(home / "plugins/plur1bus")], check=True)
         target = root / "reranker-target.json"
         target.write_text('{"provider":"disabled"}', encoding="utf-8")
-        retrieval = [str(python), "-I", str(bundle / "installer.py"), "--bundle", str(bundle),
+        retrieval = [str(python), "-I", "-B", str(bundle / "installer.py"), "--bundle", str(bundle),
                      "--home", str(home), "--python", str(python), "--profile", "default",
                      "--retrieval-kind", "reranker", "--retrieval-target", str(target)]
         settings_plan = json.loads(subprocess.check_output(retrieval, text=True))

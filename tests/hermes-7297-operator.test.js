@@ -218,6 +218,22 @@ test('verified staged amounts and provider pauses have localized and private exp
   }
 });
 
+test('web distinguishes keyed sibling panels and keeps their identity on same-profile refresh', async () => {
+  const app = setup('dashboard', async url => url.endsWith('/status')
+    ? { agentId: 'Coder', profile: 'alpha', configured: true }
+    : { proposals: [] });
+  const render = app.mount(app.StatusPage);
+  render(); await tick();
+  const page = render();
+  const keys = tree => tree.children.map(child => child?.props?.key).filter(key => key != null).map(String);
+  const first = keys(page);
+  assert.ok(first.length >= 2, 'the vault and settings editors must be bound to their owner');
+  assert.equal(new Set(first).size, first.length, 'React must distinguish every keyed sibling');
+  await visit(page, 'button').find(button => text(button) === 'Refresh').props.onClick();
+  await tick();
+  assert.deepEqual(keys(render()), first, 'refresh must preserve open editors for the current owner');
+});
+
 test('web ties media, vault and skill previews to the active profile even with an identical agent alias', async () => {
   let profile = 'alpha', finish;
   const app = setup('dashboard', async url => {
