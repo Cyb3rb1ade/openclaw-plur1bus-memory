@@ -9,6 +9,17 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [7.29.7-hermes.0]
 
+Der [Funktionsabgleich mit OpenClaw](docs/audits/hermes-7.29.7-coverage.md) umfasst die Änderungen ab 7.29.2 und die Besonderheiten der Hermes-Installation.
+
+### Neu in Hermes Desktop, Dashboard und Controls
+
+- **Obsidian** – Geänderte Notizen im privaten Chat einzeln prüfen oder risikoarme Vorschläge gemeinsam freigeben. Der Abendhinweis erscheint nur bei offenen Punkten aus dem jüngsten Paket der letzten 24 Stunden. Uhrzeiten, Zeitzonen, Zustellung, Ausschlüsse und Prüffrist lassen sich pro Profil einstellen.
+- **Speicherung und Abruf** – Automatische Duplikatprüfung nach Autor und exaktem Text. Für eine semantische Zusammenführung sind zusätzliche Freigaben erforderlich. Datumsfilter berücksichtigen die lokale Zeitzone. Treffer, Statistiken und Rückmeldungen verwenden die tatsächlich sichtbaren Erinnerungen.
+- **Bedienung** – Eingaben bleiben bei einer Aktualisierung erhalten. Veraltete Antworten und Freigaben anderer Profile werden verworfen. Die Modellvorschau nennt Profil, Zielgröße und Speicherbedarf. Der Medienraum zeigt die fertigen Dateien und erlaubt Pausieren, Fortsetzen und Verwerfen einer unfertigen Umrechnung.
+- **Private Befehle** – Erinnerungswünsche auf Deutsch und Englisch mit Bestätigung. Wiki-Einträge, mehrzeilige Korrekturen und Vertrauensänderungen prüfen die aktuelle Quelle und den Besitzer. Die Skill-Werkstatt trennt Prüfung und Veröffentlichung.
+- **Wartung** – Sicherungen berücksichtigen spätere Löschungen. Der Wechsel des Embedding-Modells prüft Besitz, Datensätze, Metadaten und den gesicherten Fortschritt. Der Reranker behält seine Einstellungen beim Ausschalten. Ein Schlüssel wechselt nicht unbemerkt zum nächsten Anbieter.
+- **Gedächtnis** – Verbesserte Quellennachweise bei Neo und KNOWLEDGE, Sprecherzuordnung in Episoden, neutrale Stimmung, private Träume, Wochenwechsel und Hinweise. Siehe auch die [Grenzen des Ports](docs/audits/hermes-7.29.7-coverage.md#feature-coverage).
+
 ### Neu (Hermes)
 
 - **Tabellen zusammenführen (Option, aus)** – Mit `maintenance.compaction.enabled: true` führt der geplante Tageslauf die Tabellen `memories` und `metadata` des Agenten zusammen und entfernt Versionen, die älter als `keepDays` sind (Vorgabe 7, erlaubt 1 bis 3.650 Tage). Er beginnt erst ab `minFragments` (100) oder `minVersions` (500) und wartet je Tabelle mindestens 20 Stunden bis zum nächsten Mal. Eine ungültige Angabe stoppt den Schritt, statt auf die Vorgabe zurückzufallen. Karteninhalte ändern sich nicht. Während des Zusammenführens warten alle Schreibvorgänge desselben Datenverzeichnisses.

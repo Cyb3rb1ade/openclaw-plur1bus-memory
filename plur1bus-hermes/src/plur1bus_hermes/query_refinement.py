@@ -160,7 +160,7 @@ _CONVERSATION_CUES = tuple(re.compile(pattern, re.I) for pattern in (
 ))
 
 
-def conversation_recall_range(query: str, *, now: datetime | None = None) -> dict[str, str] | None:
+def conversation_recall_range(query: str, *, now: datetime | None = None, timezone_name="UTC") -> dict[str, str] | None:
     """Use createdAt for unambiguous relative conversation time only."""
     from .cognition import parse_temporal_range
 
@@ -172,6 +172,7 @@ def conversation_recall_range(query: str, *, now: datetime | None = None) -> dic
     reference = now or datetime.now(timezone.utc)
     if reference.tzinfo is None:
         reference = reference.replace(tzinfo=timezone.utc)
+    reference = reference.astimezone(timezone.utc)
     for raw in _CLAUSE.split(cleaned):
         clause = _DURATION.sub("", raw)
         if (
@@ -187,7 +188,7 @@ def conversation_recall_range(query: str, *, now: datetime | None = None) -> dic
         for match in _RELATIVE.finditer(clause):
             if not any(match.start() <= end + 60 and start <= match.end() + 60 for start, end in cues):
                 continue
-            candidate = parse_temporal_range(match.group(), now=reference)
+            candidate = parse_temporal_range(match.group(), now=reference, timezone_name=timezone_name)
             if candidate:
                 ranges[(candidate["start"], candidate["end"])] = candidate["source"]
         if len(ranges) == 1:

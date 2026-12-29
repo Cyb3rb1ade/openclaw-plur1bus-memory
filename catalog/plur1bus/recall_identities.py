@@ -57,6 +57,60 @@ def fuse_recall_identities(rows: list[dict], k: float = 60, *, primary_identity:
     ]
 
 
+def rerank_fused(query, rows, rerank, submit, deadline, config, *, limit=None):
+    """Reorder admitted rows using only timely, unique indices into this request."""
+    started = time.monotonic()
+    if len(rows) < 2 or deadline <= started:
+        return rows
+    config = config if isinstance(config, Mapping) else {}
+    timeout = config.get("timeoutMs")
+    if timeout is None:
+        seconds = config.get("timeoutSeconds")
+        timeout = seconds * 1000 if type(seconds) in (int, float) else 200
+    if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
+        timeout = 200
+    end = min(deadline, started + min(600, timeout) / 1000)
+    request = [dict(row, _fusionIndex=i) for i, row in enumerate(rows[:limit])]
+
+    def rank():
+        if time.monotonic() >= end:
+            raise TimeoutError("recall ranking expired before admission")
+        ranking = rerank(query, request)
+        return ranking, time.monotonic()
+
+    future = None
+    try:
+        future = submit(rank)
+        ranking, finished = future.result(timeout=max(0, end - time.monotonic()))
+        if finished > end:
+            raise TimeoutError("late recall ranking")
+        if not isinstance(ranking, list):
+            raise RuntimeError("invalid recall ranking")
+        result, used, ceiling = [], set(), math.inf
+        for item in ranking:
+            if not isinstance(item, Mapping):
+                continue
+            index, score = item.get("_fusionIndex"), item.get("rerankScore")
+            if (type(index) is not int or not 0 <= index < len(request) or index in used
+                    or type(score) not in (int, float) or not math.isfinite(score)):
+                continue
+            used.add(index)
+            ceiling = min(ceiling, score)
+            result.append(dict(rows[index], rerankScore=ceiling))
+        if not result:
+            raise RuntimeError("no valid ranking positions")
+        result.extend(dict(row, rerankScore=min(0, ceiling))
+                      for i, row in enumerate(rows) if i not in used)
+        return result
+    except Exception as error:
+        if future is not None:
+            future.cancel()
+        if config.get("fallbackOnError") is False:
+            raise
+        LOGGER.debug("keeping recall rank fusion (%s)", type(error).__name__)
+        return rows
+
+
 class RecallIdentityRouter:
     """One profile-owned query encoder per approved, certified embedding identity."""
 
@@ -116,7 +170,10 @@ class RecallIdentityRouter:
         def before_deadline(embed, *args, **kwargs):
             if time.monotonic() >= deadline:
                 raise TimeoutError("recall embedding deadline reached before admission")
-            return embed(*args, **kwargs)
+            vector = embed(*args, **kwargs)
+            if time.monotonic() >= deadline:
+                raise TimeoutError("recall embedding completed after deadline")
+            return vector
 
         jobs = {}
         try:
@@ -124,6 +181,8 @@ class RecallIdentityRouter:
         except AdmissionRejected:
             LOGGER.debug("primary recall encoder is busy")
         for identity in self._configs:
+            if time.monotonic() >= deadline:
+                break
             try:
                 jobs[identity] = submit(before_deadline, self._embed_secondary, identity, query, clean_text)
             except AdmissionRejected:

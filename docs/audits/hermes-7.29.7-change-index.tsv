@@ -1,0 +1,336 @@
+release	line	topic	areas
+7.29.7	14	Abendprüfung nach dem Update	Workspace, Review
+7.29.7	18	Abendnachricht	Review, Schedules
+7.29.6	24	Einrichtung der Cron-Jobs	Schedules, OpenClaw
+7.29.6	26	Große Konfigurationen	Schedules, Install, OpenClaw
+7.29.6	28	Verfall alter Review-Pakete	Review, Schedules
+7.29.5	36	Morgen-Review	Review, Messages
+7.29.5	40	Automatisches Zusammenführen	Merge
+7.29.5	42	Rückweg auf 7.29.3	Install, OpenClaw
+7.29.5	46	Wiederherstellung	Isolation, Migration, Install
+7.29.5	48	Wartungsskripte	Maintenance, Install, OpenClaw
+7.29.5	50	Geteilte Altbestände	Maintenance, Isolation, Migration
+7.29.5	52	Deploy-Schutz	Install, OpenClaw
+7.29.5	54	Installer	Install, OpenClaw
+7.29.5	56	Reranker-Schlüssel	Models, UI
+7.29.5	58	Dashboard	UI
+7.29.5	60	Erlebnisstufe „Lebendig“	Workspace, Review, Schedules, Experience, UI
+7.29.5	62	Belege der Review	Review, Merge, Isolation
+7.29.5	64	Obsidian	Workspace
+7.29.5	66	Befehle und Skills	Messages, Commands, Workshop
+7.29.5	68	Fragmente und Laufzeit	Schedules, Maintenance
+7.29.5	70	Zeitangaben im Recall	Retrieval, Experience
+7.29.5	72	Recall-Auswahl	Retrieval, Isolation, Experience
+7.29.5	74	Medienraum	Migration, Media, UI
+7.29.5	76	Medien-Re-Embedding	Migration, Media, UI
+7.29.5	78	Episoden, Träume und Stimmung	Experience
+7.29.5	80	Reminder und lokale Modelle	Reminders, Models, UI
+7.29.5	82	Agentenliste	Experience, Commands, Workshop, UI, OpenClaw
+7.29.5	84	Sprachausgabe	OpenClaw
+7.29.5	86	Abhängigkeiten	Install, OpenClaw
+7.29.5	88	Link-Index	Workspace, Retrieval
+7.29.5	90	Eingaben wie „constructor“	Isolation, OpenClaw
+7.29.5	92	Konsolidierungstest	Maintenance, OpenClaw
+7.29.5	94	Betriebstests	Install, OpenClaw
+7.29.5	96	Inferenztests	Models, OpenClaw
+7.29.5	98	Provider und Cache	Retrieval, Models, UI
+7.29.5	100	Re-Embedding	Migration, UI
+7.29.5	102	Obsidian	Workspace
+7.29.5	104	Hintergrundaufgaben	Schedules, Maintenance
+7.29.5	106	Vertrauen und Audit	Merge, Isolation, Commands
+7.29.5	108	Recall	Retrieval
+7.29.5	110	Speicher und Reminder	Isolation, Reminders, Commands
+7.29.5	112	Betrieb	Install, OpenClaw
+7.29.5	114	Lokale Inferenz	Models, OpenClaw
+7.29.5	116	Neo-Erklärung	Isolation, Experience
+7.29.5	118	Review-Pakete und Vault	Workspace, Review
+7.29.5	120	Wiederherstellung	Migration, Install
+7.29.5	122	Telegram	Messages, Commands
+7.29.5	124	Zeitlimits	Retrieval, Models
+7.29.5	126	curation apply-conflict	Review, Messages, Commands
+7.29.5	128	Abrufzähler	Retrieval
+7.29.5	130	Gleicher Text aus anderer Quelle	Merge, Retrieval, Isolation
+7.29.5	132	Auswahl kritischer Karten	Critical
+7.29.5	134	Beleg für übernommene Einträge	Review, Merge, Critical
+7.29.5	136	Verfall von Review-Paketen	Review, Schedules
+7.29.5	138	Obsidian-Kopfdaten	Workspace
+7.29.5	140	Lange Befehlsantworten	Messages, Commands
+7.29.5	142	Reminder	Reminders
+7.29.5	144	Chatidentität	Messages, Isolation
+7.29.5	146	Hintergrundjobs	Schedules, Maintenance
+7.29.5	148	Cron-Aufträge	Schedules, OpenClaw
+7.29.5	150	Schnellübernahme	Review
+7.29.5	152	Aufgaben und Akten	Task-files, Commands
+7.29.5	154	Workspace und Rückstand	Workspace, Review, Task-files, Isolation
+7.29.5	156	Karten und Termine	Isolation, Reminders, Commands
+7.29.5	158	Cron-Ziele und Discord	Messages, Schedules, OpenClaw
+7.29.5	160	Paketprüfung	Install, OpenClaw
+7.29.5	162	Obsidian	Workspace
+7.29.5	164	Vault und Review	Workspace, Review
+7.29.5	166	Speicher	Merge, Retrieval, Isolation, Commands
+7.29.5	168	Telegram	Messages
+7.29.5	170	Abend-Review und Befehle	Review, Messages, Commands
+7.29.5	172	Aufgaben und Verweise	Workspace, Task-files
+7.29.5	174	Review-Pakete	Review
+7.29.5	176	Speicher und Termine	Isolation, Reminders
+7.29.5	178	Zustellung	Messages
+7.29.5	180	Abend-Review und Workspace	Workspace, Review
+7.29.5	182	Spiegel und Aufgaben	Workspace, Task-files
+7.29.5	184	Übernahme vieler Aufgaben	Task-files
+7.29.5	186	Plätze im Review-Paket	Review
+7.29.5	188	Review-Anzeigen	Review, UI
+7.29.5	190	Speicher und Termine	Isolation, Reminders, Commands
+7.29.5	192	Zustellung	Messages
+7.29.5	194	Recall-Test	Retrieval
+7.29.5	196	Abend-Review	Review, Schedules
+7.29.5	198	Aufgaben und Spiegel	Workspace, Task-files
+7.29.5	200	Review-Verfall	Review
+7.29.5	202	Speicherpflege	Maintenance, Migration
+7.29.5	204	Zustellung	Messages
+7.29.5	206	Abend-Review	Review, Schedules
+7.29.5	208	Aufgaben und Spiegel	Workspace, Task-files
+7.29.5	210	Review-Verfall	Review
+7.29.5	212	Speicher und Graph	Workspace, Maintenance, Retrieval
+7.29.5	214	Zustellung	Messages
+7.29.5	216	Vorschau und Abend-Review	Review, UI
+7.29.5	218	Aufgaben und Quellen	Workspace, Task-files
+7.29.5	220	Review-Verfall	Review
+7.29.5	222	Speicher und Critical Push	Critical, Maintenance, Isolation
+7.29.5	224	Critical Push	Critical
+7.29.5	226	Abend-Review	Review, Schedules
+7.29.5	228	Obsidian	Workspace
+7.29.5	230	Morgen-Review	Review
+7.29.5	232	Speicher und Prüfung	Review, Merge, Maintenance, Isolation
+7.29.5	234	Critical-Karten	Critical
+7.29.5	236	Reranker-Test	Models, UI, OpenClaw
+7.29.5	238	Aktenbefehle und Abendprüfung	Workspace, Review, Task-files, Commands
+7.29.5	240	Vorschläge und Graph	Workspace, Task-files
+7.29.5	242	Review-Verfall	Review
+7.29.5	244	Klassifikation und Übernahme	Merge, Critical, Models
+7.29.5	246	Critical Push ohne Kontoangabe	Messages, Critical, Retrieval
+7.29.5	248	Critical Push und Nachgedanken	Critical, Experience
+7.29.5	250	Abendberichte und Projekte	Workspace, Review, Task-files
+7.29.5	252	Notizen und Verweise	Workspace, Task-files
+7.29.5	254	Paketverfall	Review
+7.29.5	256	Kritische Karten und Merge	Merge, Critical, Maintenance
+7.29.5	258	Cron und Nachgedanken	Messages, Critical, Schedules, Experience
+7.29.5	260	Abend-Review und Zurückstellen	Review, Task-files
+7.29.5	262	Notizen und Graph	Workspace
+7.29.5	264	Paketverfall	Review
+7.29.5	266	Speicher und Storno	Maintenance, Reminders, Commands
+7.29.5	268	Cron-Planung	Messages, Schedules, OpenClaw
+7.29.5	270	Abend-Review	Review, Schedules
+7.29.5	272	Spiegel und Aktenverweise	Workspace, Task-files
+7.29.5	274	Review-Verfall	Review
+7.29.5	276	Review-Belege und Erinnerungen	Review, Isolation, Reminders
+7.29.5	278	Cron-Einrichtung	Messages, Schedules, OpenClaw
+7.29.5	280	Abendberichte	Review, Schedules
+7.29.5	282	Spiegel und Graph	Workspace, Task-files
+7.29.5	284	Review-Rückstand	Review
+7.29.5	286	Tagespflege, Telegram und Zusammenführung	Merge, Messages, Critical, Maintenance
+7.29.5	288	Cron und Nachgedanken	Messages, Critical, Schedules, Experience
+7.29.5	290	Schreibberichte und Übersichten	Workspace, Review
+7.29.5	292	Spiegel und Quellen	Workspace
+7.29.5	294	Aufgaben nach Ordnerwechsel	Task-files
+7.29.5	296	Erinnerungen und Tagespflege	Maintenance, Reminders
+7.29.5	298	Zeitplanung	Schedules, OpenClaw
+7.29.5	300	Abendberichte	Review, Task-files
+7.29.5	302	Obsidian	Workspace
+7.29.5	304	Review-Ordner	Workspace, Review
+7.29.5	306	Speicher und Hinweise	Critical, Maintenance, Isolation
+7.29.5	308	Cron-Planung	Schedules, OpenClaw
+7.29.5	310	Archiv und Anzeigen	Workspace, Review, Task-files, Commands, UI
+7.29.5	312	Erinnerungsspiegel	Workspace
+7.29.5	314	Review-Ordner	Workspace, Review
+7.29.5	316	Benutzerkarten und Hinweise	Messages, Critical, Maintenance, Isolation, Reminders, Experience
+7.29.5	318	Cron-Planung	Schedules, OpenClaw
+7.29.5	320	Abendprüfung	Review
+7.29.5	322	Obsidian-Spiegel	Workspace
+7.29.5	324	Review-Verfall und Initialisierung	Review
+7.29.5	326	Gemeinsame Erinnerungen	Merge, Maintenance, Isolation, Migration
+7.29.5	328	Cron-Einrichtung	Schedules, OpenClaw
+7.29.5	330	Review-Befehle	Review, Commands
+7.29.5	332	Notizvorschläge	Workspace
+7.29.5	334	Review-Verfall	Review
+7.29.5	336	Gemeinsame Erinnerungen	Merge, Maintenance, Isolation, Migration
+7.29.5	338	Cron-Einrichtung	Schedules, OpenClaw
+7.29.5	340	Review und Berichte	Review, UI
+7.29.5	342	Notizbelege	Workspace, Review
+7.29.5	344	Workspace-Auswahl	Workspace
+7.29.5	346	Abrufe und Erinnerungen	Maintenance, Retrieval, Isolation, Reminders
+7.29.5	348	Cron-Einrichtung	Schedules, OpenClaw
+7.29.5	350	Abendprüfung	Review
+7.29.5	352	Notizvorschläge	Workspace, Review
+7.29.5	354	Review-Ordner	Workspace, Review
+7.29.5	356	Speicher und Wartung	Maintenance, Isolation
+7.29.5	358	Cron-Einrichtung	Schedules, OpenClaw
+7.29.5	360	Reflexion	Experience
+7.29.5	361	Abendprüfung	Review, Task-files
+7.29.5	362	Notizprüfung	Workspace, Review
+7.29.5	363	Vaults	Workspace
+7.29.5	364	Speicher und Abruf	Maintenance, Retrieval, Isolation
+7.29.5	365	Cron-Einrichtung	Schedules, OpenClaw
+7.29.5	366	Berichte und Befehle	Commands
+7.29.5	367	Notizen und Aufgaben	Workspace, Task-files
+7.29.5	368	Review-Fristen	Review
+7.29.5	369	Speicher und Erinnerungen	Maintenance, Reminders
+7.29.5	370	Cron-Einrichtung	Schedules, OpenClaw
+7.29.5	371	Recall	Retrieval, Experience
+7.29.5	372	Review und Archiv	Review
+7.29.5	373	Markdown	Workspace
+7.29.5	374	Workspace-Erkennung	Workspace
+7.29.5	375	Speicher	Maintenance, Retrieval, Isolation
+7.29.5	376	Cron und Critical	Messages, Critical, Schedules, OpenClaw
+7.29.5	377	Review und Berichte	Review
+7.29.5	378	Markdown	Workspace
+7.29.5	379	Vault-Auswahl	Workspace
+7.29.5	380	Speicher und Hintergrundjobs	Maintenance, Isolation
+7.29.5	381	Zustellung und Befehle	Messages, Commands
+7.29.5	382	Episoden- und Archivtests	OpenClaw
+7.29.5	383	ONNX-Abhängigkeitstest	OpenClaw
+7.29.5	384	Windows-Pfadtest	Install, OpenClaw
+7.29.5	385	Speicher und Vault	Workspace, Isolation
+7.29.5	386	Review und Workspaces	Workspace, Review, Task-files
+7.29.5	388	Morgenkarten	Review, Messages
+7.29.5	389	Zustellung	Messages, Reminders, Commands
+7.29.5	390	Berechtigungen und Crons	Messages, Schedules, Isolation, OpenClaw
+7.29.5	391	Speicherpfad und Konsolidierung	Maintenance, Isolation
+7.29.5	392	Review-Lebenszyklus	Review
+7.29.5	393	Obsidian-Schreiber und Parser	Workspace, Task-files
+7.29.5	397	Review-Befehle	Review, Messages, Commands
+7.29.5	398	Abendprüfung	Review
+7.29.5	399	Obsidian	Workspace
+7.29.5	400	Vorschläge	Workspace, Review
+7.29.5	401	Aufgaben	Task-files
+7.29.5	402	Duplikate	Merge
+7.29.5	403	Review-Verfall	Review
+7.29.5	404	Review-Pakete	Review
+7.29.5	405	Berechtigungen	Messages, Isolation
+7.29.5	406	Feature-Crons	Schedules, OpenClaw
+7.29.5	407	Speicher und Capture	Maintenance, Isolation, Reminders
+7.29.5	408	Zusammenführungen	Merge
+7.29.5	409	KNOWLEDGE	Isolation
+7.29.5	410	Nachtlauf und Critical-Push	Critical, Schedules, Maintenance, Experience
+7.29.5	411	Speicher	Maintenance, Isolation
+7.29.5	412	Obsidian	Workspace
+7.29.5	413	Tests	OpenClaw
+7.29.5	414	Tests	OpenClaw
+7.29.5	415	Review-Knöpfe	Review, Messages
+7.29.5	416	Modellvorschläge	Messages
+7.29.5	417	Vault	Workspace, Task-files
+7.29.5	418	Abendbericht	Workspace, Review, Task-files
+7.29.5	419	Review-Auswahl	Review
+7.29.5	420	Abendprüfung	Review
+7.29.5	421	Review-Befehle	Review, Messages, Commands
+7.29.5	422	Vault-Wechsel	Workspace, Review
+7.29.5	423	Quellenauswahl	Workspace
+7.29.5	424	Aufgabenliste	Task-files
+7.29.5	425	Notizimporte	Workspace, Review
+7.29.5	426	Verfall	Review
+7.29.5	427	Aufgaben	Task-files
+7.29.5	428	Review-Pakete	Review
+7.29.5	429	Speichern und Vergessen	Isolation, Migration, Commands
+7.29.5	430	Zusammenführen	Merge
+7.29.5	431	Speicherpfad	Maintenance, Isolation, Migration
+7.29.5	432	Konsolidierung	Maintenance
+7.29.5	433	KNOWLEDGE	Isolation
+7.29.5	434	Critical Push	Critical
+7.29.5	435	Offene Pakete	Review
+7.29.5	436	Parallele Reviews	Review
+7.29.5	437	Ausführung	Review
+7.29.5	438	Aufgaben und Quellen	Workspace, Task-files
+7.29.5	439	Zählung	Review
+7.29.5	440	Verfallsfrist	Review
+7.29.5	441	Private Cron-Zustellung	Messages, Schedules, OpenClaw
+7.29.5	442	Morgen-Review	Review, Messages
+7.29.5	443	Merge- und Modellkarten	Merge, Messages
+7.29.5	444	Schreibbelege	Review, Isolation
+7.29.5	445	Entscheidungen	Review, Isolation
+7.29.5	446	Audit und Bestätigung	Review, Messages, Isolation, Commands
+7.29.5	447	Sammelfreigabe	Review, Messages
+7.29.5	448	Rückmeldung	Review, Messages, Commands
+7.29.5	449	P0 – Verfall im Dienst	Review, Schedules
+7.29.5	450	P1 – Paketauswahl	Review
+7.29.5	451	P2 – Abbruch beim Speichern	Review
+7.29.5	452	P3 – Zurückstellen	Review
+7.29.5	453	P4 – Löschschutz	Review, Isolation
+7.29.5	454	P5 – Teilübernahme	Review
+7.29.5	455	P6 – Abendzusammenfassung	Review, Task-files
+7.29.5	456	Notizimporte	Workspace, Review
+7.29.5	457	Kurationsprotokoll	Review, Isolation
+7.29.5	459	Snapshots und Restore	Migration, Install
+7.29.5	461	Wartungsskripte	Install, OpenClaw
+7.29.5	463	Recall in Gruppen und fremden Chats	Retrieval, Isolation
+7.29.5	465	Vertraulichkeits-Einstufung	Isolation
+7.29.5	467	Doppelte Erinnerungs-IDs	Retrieval, Isolation, Migration
+7.29.5	469	Chats mit Doppelpunkt in der Kennung	Messages, Retrieval, Isolation, Commands
+7.29.5	470	Textbefehle in Slack und Mattermost	Messages, Reminders, Commands, OpenClaw
+7.29.5	472	Journal, Episoden und Stimmung	Experience
+7.29.5	474	Neo-Embedding	Isolation, Models, Experience
+7.29.5	476	Neo-Migration, Status und Protokolle	Isolation, Migration, Experience
+7.29.5	478	Schreibweise von Agentennamen	Isolation, Experience, Commands, Workshop, UI
+7.29.5	480	Medienraum und Re-Embedding	Migration, Media, UI
+7.29.5	482	Dashboard-Schalter	Models, UI
+7.29.5	484	Obsidian-Dienst	Workspace, Review, Schedules, Maintenance
+7.29.5	486	Zeitangaben in Remindern	Reminders
+7.29.5	488	Installer	Install, OpenClaw
+7.29.5	490	Snapshots und Wiederherstellung	Migration, Install
+7.29.5	492	Vertraulichkeit, Medien und lokale Modelle	Isolation, Models, Media
+7.29.5	494	Installer und Hintergrundjobs	Schedules, Maintenance, Install, OpenClaw
+7.29.5	496	Leichtschlaf, Episoden und REM	Experience
+7.29.5	498	Doppelte Fassungen und Deutungen	Merge, Retrieval, Isolation, Experience
+7.29.5	500	Protokolle nach voller Platte	Maintenance
+7.29.5	502	Obsidian-Doctor vollständig und mit passenden Befehlen	Workspace, UI
+7.29.5	504	Recall-Ergänzungen	Retrieval, Experience
+7.29.5	506	Befehle und Dashboard	Merge, Messages, Commands, Workshop, UI
+7.29.5	508	Dashboard und Einstellungen	Models, UI
+7.29.5	510	Hintergrundjobs und Deploy	Schedules, Maintenance, Install, OpenClaw
+7.29.5	512	Vertraulichkeit	Isolation, Experience
+7.29.5	514	Snapshots und Skripte	Migration, Install
+7.29.5	516	Obsidian und Freigaben	Workspace, Review
+7.29.5	518	Neo-Speicher und Träume bei Störungen	Isolation, Models, Experience
+7.29.5	520	Reminder und Einstellungen	Reminders, Models, UI
+7.29.5	522	Suche und nächtliche Läufe	Maintenance, Retrieval, Isolation, Experience
+7.29.5	524	Befehle	Messages, Commands
+7.29.5	526	Vertraulichkeit bei fehlenden Urteilen	Isolation, Experience
+7.29.5	528	Träume und Neo-Speicher	Isolation, Experience
+7.29.5	530	Fehlgeschlagene Schreibvorgänge	Maintenance, Isolation, Migration
+7.29.5	532	Hintergrundjobs	Schedules, Maintenance
+7.29.5	534	Freigabekarten und Skripte	Review, Messages, Critical
+7.29.5	536	Skripte und Installer	Install, OpenClaw
+7.29.5	538	Reminder und Dashboard	Reminders, Models, UI
+7.29.5	540	Stimmung und Text	Models, Experience
+7.29.5	542	Recall-Hinweise	Retrieval, Isolation, Experience
+7.29.5	544	Zeitangaben im Prompt	Retrieval, Experience
+7.29.5	546	Recall mit mehreren Embedding-Modellen	Retrieval, Models
+7.29.5	548	Wiki, Suche und Vorschläge	Retrieval, Isolation, Commands, Workshop
+7.29.5	550	Medien und Embedding-Dienst	Models, Media
+7.29.5	552	Review-Karten und Vault-Abgleich	Workspace, Review, Messages
+7.29.5	554	Feature-Crons und Installer	Schedules, Install, OpenClaw
+7.29.5	556	Notizen beendeter Erinnerungen im Vault	Workspace
+7.29.5	558	Erinnerungen, die nicht in den Vault gehören	Workspace
+7.29.5	560	Nächtliche Verknüpfungen	Workspace, Experience
+7.29.5	562	Nachtjobs und gemeinsamer Speicher	Schedules, Maintenance, Isolation, Experience
+7.29.5	564	Sprache und Skills im Chat	Messages, Commands, Workshop, OpenClaw
+7.29.5	566	Falsche Eingaben in Befehlen	Messages, Reminders, Commands
+7.29.5	568	Erfassung und ausgeglichene Stimmung	Experience
+7.29.5	570	Zusammenführung durch ein Modell	Merge
+7.29.5	572	Re-Embedding und Medien	Models, Migration, Media, UI
+7.29.5	574	Wartungsskripte	Maintenance, Install, OpenClaw
+7.29.5	576	Neo-Index und Wartungsskripte	Maintenance, Install, OpenClaw
+7.29.5	578	Chat-Befehle	Messages, Reminders, Commands, Workshop
+7.29.5	580	Hinweise und Embedding-Cache	Retrieval, Models, Experience
+7.29.5	582	Besitzer in Direktchats	Messages, Retrieval, Isolation
+7.29.5	584	Vergessen mit Medium	Isolation, Migration, Media, Commands
+7.29.5	586	Gemeinsamer Obsidian-Vault	Workspace, Isolation
+7.29.5	588	Auswahl des Vaults	Workspace, Isolation
+7.29.5	590	Sprecher, Vorschläge und Logs	Isolation, Commands, Workshop, UI, OpenClaw
+7.29.5	594	Vorschau	Review, Messages
+7.29.5	595	Discord-Knöpfe	Review, Messages, OpenClaw
+7.29.5	596	Cron	Review, Schedules, OpenClaw
+7.29.5	597	Discord	Review, Messages, OpenClaw
+7.29.5	598	Webchat und App	Review, Messages, OpenClaw
+7.29.5	599	Dispatcher	Review, Messages, OpenClaw
+7.29.3	605	Merge-Vorschläge	Merge, Isolation
+7.29.3	606	Review-Karten	Review, Merge, Messages
+7.29.3	607	Speichern	Merge, Isolation

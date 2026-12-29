@@ -119,3 +119,16 @@
 .pb-page .pb-number button:enabled { background: #4844a8; color: white; border-color: #7774cf; }
 .pb-page .pb-number { justify-content: space-between; }
 .pb-page .pb-number input { box-sizing: border-box; }
+.pb-page .pb-number { min-width:0 }
+.pb-page .pb-number input, .pb-page .pb-patterns textarea { box-sizing:border-box; width:100%; }
+.pb-page .pb-patterns textarea { resize:vertical; min-height:6em; font:inherit; line-height:1.45; color:inherit; background:transparent; border:1px solid var(--border,#626674); padding:10px; border-radius:7px; }
+.pb-page .pb-patterns textarea:focus-visible { outline:2px solid currentColor; outline-offset:2px; }
+.pb-page .pb-setting-row .pb-review { white-space:pre-line; overflow-wrap:anywhere; }
+.pb-page .pb-number [role=alert] { flex-basis:100%; opacity:1; }
+.pb-page .pb-clear { font:inherit; cursor:pointer; }
+.pb-page .pb-vault-health dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:12px;margin:12px 0;}
+.pb-page .pb-vault-health dl>div{padding:8px 0;border-top:1px solid var(--pb-line,var(--border,#555))}
+.pb-page .pb-vault-health dt{font-size:13px;opacity:.82;}
+.pb-page .pb-vault-health dd{font-size:20px;margin:4px 0 0;font-variant-numeric:tabular-nums;}
+.pb-page .pb-rebuild{padding:16px;border:1px solid var(--border,#555);border-radius:8px;margin-block:14px;overflow-wrap:anywhere}
+.pb-page .pb-rebuild progress{display:block;width:100%;margin-block:8px}

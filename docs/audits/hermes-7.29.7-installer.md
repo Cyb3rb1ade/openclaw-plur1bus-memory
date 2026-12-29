@@ -1,0 +1,20 @@
+# Hermes 7.29.7 installer and migration backups
+
+Compared OpenClaw `v7.29.2..d3b9425038` with the Hermes adapter at `4c479ba820`. The reference cases are the existing-install, reconfigure, abort, snapshot-places and N66 installer tests, plus the staged migration and rollback checks. Hermes installs profile packages independently of memory migration. Its package rollback restores selected files. Offline data restore and generation recovery remain separate reviewed operations.
+
+## Package installation
+
+- An already active legacy profile keeps its original YAML, comments and permissions. Invalid top-level YAML values stop planning. An explicit activation that changes settings verifies the resulting mapping, including unrelated values, before publication. Re-serializing changed YAML can still change formatting or comments.
+- The package and retirement lists exclude provider settings and their config backups. A modified obsolete file blocks retirement. A reviewed replacement of an existing package file still creates a recoverable copy. File and wheel checks cover preparation, dependency installation and publication. The installer reads back backup bytes before modifying dependencies or files.
+- On a caught interruption before Hermes PM admission, the installer reverses its own file changes under the install lock. A subsequent user edit stays in place and the journal records the file for review. Newly created files move to the recovery directory. This does not undo pip or authorize a runtime restart. Once PM admission might have begun, explicit rollback must restore package declarations before requesting the prior selection.
+- Rollback checks the saved plan, retained bytes and PM profile references before writing. Each restored file is verified, and final verification detects edits made during recovery. Older transactions without a saved plan retain the earlier journal and checksum checks. Local checksums cannot authenticate a hostile rewrite of every input, plan and receipt. A hard process kill or power loss can still leave a lock and transaction for manual recovery.
+
+## Model change
+
+Both setup and the dashboard use the same source-copy checks. Each stage requires a valid current model plan and private writer. A repeat reuses an existing backup only when its receipt, full file hashes, directory inventory and the current writer agree. This includes ancillary files, empty directories and the separate metadata table. Linked, truncated, changed and unrecognized copies remain available for inspection. An explicit stage can create a new copy. Activation never creates one and repeats the check inside the generation, writer and stage locks. Checkpoints preserve verified model results across retries. This avoids another full copy and duplicate completed inference calls, while full verification still reads the source and backup.
+
+## Evidence and limits
+
+The original installer suite passed 184 tests and 10 subtests before the new regressions. The focused red tests reproduced stale files, configuration loss, unchecked backups and incomplete rollback. The new cases are in `distribution/tests/test_installer_recovery_7297.py` and `plur1bus-hermes/tests/test_retrieval_backup_7297.py`. A final installer run passed 231 tests and 28 subtests, including legacy plans, PM readmission, runtime recovery, declared platform dependencies and simulated ARM and Intel wheel selection. The retrieval, re-embedding, generation and setup suite passed 127 tests and 9 subtests on Python 3.12. The fixtures use temporary homes, local LanceDB and fake dependency publishers, encoders and runtime workers.
+
+The upstream `semver` override affects the Node development dependency graph. No Python runtime pin was changed for it. Python 3.14 and foreign native platforms are represented by dependency markers and mocked interpreter facts. No release builds, signing, actual wheel installation, live homes, paid calls, operating-system service transitions or native PM admission were exercised here.

@@ -61,6 +61,9 @@ def _original(event):
 
 def command_key(text):
     """Keep a fingerprint of a human slash command, never its arguments."""
+    from .wiki import command_proof
+    if proof := command_proof(text):
+        return proof
     if isinstance(text, str) and len(text) <= 512 and text.startswith("/plur1bus "):
         return hashlib.sha256(" ".join(text.split()).encode()).digest()
     return None
@@ -82,7 +85,8 @@ def inbound_answer(event, route):
             or str(getattr(getattr(reply, "author", None), "id", "")) != route.identity.account
             or str(getattr(getattr(reply, "channel", None), "id", "")) != route.identity.chat_id):
         return None
-    return owner_review.parse_review_answer(raw, reply_to_id=str(reply.id), reply_to_body=reply.content)
+    route.reply_id = str(reply.id)
+    return owner_review.parse_review_answer(raw, reply_to_id=route.reply_id, reply_to_body=reply.content)
 
 
 def _read(bridge, route, text, review_id):
@@ -99,6 +103,7 @@ def _read(bridge, route, text, review_id):
             return None
         who = controls._review_scope(runtime, identity)
         card = owner_review.review_question(runtime, who, text=text, verified_inbound=True, review_id=review_id,
+                                            reply_to_id=route.reply_id,
                                             telegram_available=bridge.has_telegram_owner(route.key[0], runtime.config))
         return (runtime, who, card) if card else None
     finally:
@@ -106,17 +111,29 @@ def _read(bridge, route, text, review_id):
             controls._shutdown_runtime(runtime)
 
 
-def _finish(controls, result, confirmed):
+def _finish(controls, result, confirmed, message_id=""):
     runtime, who, card = result
     try:
         if not confirmed and card.get("reference"):
             owner_review.revoke_card(runtime, who, card, verified_inbound=True)
+        elif card.get("morning") and message_id:
+            from .morning_cards import bind_question
+            from .review_sources import reviewer
+            from .review_store import open_reviews
+            try:
+                actor = reviewer(runtime, who, verified_inbound=True)
+                with open_reviews(runtime._domain) as store:
+                    if store:
+                        bind_question(store, actor, card["reference"], message_id)
+            except Exception as exc:
+                _LOG.warning("Private morning receipt failed (%s)", type(exc).__name__)
+                owner_review.revoke_card(runtime, who, card, verified_inbound=True)
     finally:
         controls._shutdown_runtime(runtime)
 
 
 async def _deliver(bridge, route, *, text="", review_id=None):
-    pending, confirmed = None, False
+    pending, confirmed, message_id = None, False, ""
     try:
         async with route.delivery:
             if not route.live() or route.delivered:
@@ -139,13 +156,14 @@ async def _deliver(bridge, route, *, text="", review_id=None):
                             "user_id": route.identity.user_id}
             result = await route.adapter().send(route.identity.chat_id, card["text"], metadata=metadata)
             confirmed = getattr(result, "success", False) is True
+            message_id = getattr(result, "message_id", "")
             if not confirmed:
                 _LOG.warning("Private review delivery was not confirmed")
     except Exception as exc:
         _LOG.warning("Private review delivery unavailable (%s)", type(exc).__name__)
     finally:
         if pending:
-            await bridge._controls._delivery_io(_finish, bridge._controls, pending, confirmed)
+            await bridge._controls._delivery_io(_finish, bridge._controls, pending, confirmed, message_id)
 
 
 def schedule_question(bridge, route, review_id=None, *, text=""):
@@ -182,11 +200,15 @@ def answer_command(bridge, route, runtime, identity, command, arguments):
     text = " ".join(["/plur1bus", command, *arguments])
     if route.command != command_key(text):
         return _DENIED
+    if command == "wiki" and len(arguments) == 1:
+        from .wiki import wiki_command
+        return wiki_command(runtime, identity, arguments[0], bridge._controls._confirmations, verified_inbound=True)
     if command in {"yes", "no", "ja", "nein"} and route.answer:
         yes, reference = route.answer
         reply = owner_review.review_question(runtime, identity, text=("yes " if yes else "no ") + reference,
-                                             verified_inbound=True)
+                                             verified_inbound=True, reply_to_id=route.reply_id)
         return reply["text"] if reply and reply.get("handled") else _DENIED
-    if command in {"review-op", "curation"}:
-        return owner_review.review_command(runtime, identity, command, arguments, verified_inbound=True)
+    if command in {"review-op", "curation", "obsidian", "review", "evening"}:
+        return owner_review.review_command(runtime, identity, command, arguments, verified_inbound=True,
+                                           on_ready=lambda: bridge.morning_ready(runtime, identity, route))
     return _DENIED

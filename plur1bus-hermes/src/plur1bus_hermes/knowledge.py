@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import stat
@@ -23,6 +24,36 @@ from .knowledge_budget import (
 from .knowledge_completion import complete_edit, output_token_count
 from .valid_time import is_entry_live
 from .sensitivity import is_confidential
+from .neo_evidence import permits_prompt
+
+
+def parse_knowledge_ledger(data: bytes) -> list[dict]:
+    """Never promote from state preceding an incomplete or undecodable decision."""
+    if data and not data.endswith(b"\n"):
+        raise ValueError("incomplete promotion ledger")
+    events = []
+    for line in data.splitlines():
+        if not line.strip():
+            continue
+        item = json.loads(line.decode("utf-8"))
+        if (not isinstance(item, dict) or item.get("status") not in ("pending", "confirmed", "stale", "unverified")
+                or ("sourceProof" in item and (not isinstance(item["sourceProof"], str)
+                                               or not re.fullmatch(r"[a-f0-9]{64}", item["sourceProof"])))
+                or any(not isinstance(item.get(key), str) or not item[key]
+                       for key in ("proposalId", "memoryId", "fingerprint", "text"))):
+            raise ValueError("invalid promotion event")
+        events.append(item)
+    return events
+
+
+def read_knowledge_ledger(path: Path) -> list[dict]:
+    """Read the whole private approval journal under the caller's writer lock."""
+    try:
+        with os.fdopen(open_existing(path), "rb") as stream:
+            data = stream.read()
+    except FileNotFoundError:
+        return []
+    return parse_knowledge_ledger(data)
 
 
 def knowledge_path(root: Path, *parts: str) -> Path:
@@ -41,7 +72,9 @@ def content_fingerprint(text: str, category: str, scope_key: str) -> str:
 
 def is_eligible(metadata: dict[str, Any], cognition: dict[str, Any], minimum: float) -> bool:
     """Apply the conservative fact/decision gate before a human proposal exists."""
-    if is_invalidated(metadata):
+    if (is_invalidated(metadata) or is_invalidated(cognition)
+            or not permits_prompt(metadata) or not permits_prompt(cognition)
+            or cognition.get("sensitivity") not in (None, "", "personal", "banal")):
         return False
     category = str(metadata.get("type") or metadata.get("category") or "").lower()
     if category not in {"fact", "decision"}:
@@ -49,7 +82,10 @@ def is_eligible(metadata: dict[str, Any], cognition: dict[str, Any], minimum: fl
     try:
         importance = float(metadata.get("importance") or 0)
         quality = float(cognition.get("factQuality") or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if (not all(math.isfinite(value) and 0 <= value <= 1 for value in (importance, quality, minimum))
+            or isinstance(metadata.get("importance"), bool) or isinstance(cognition.get("factQuality"), bool)):
         return False
     text = str(metadata.get("text") or metadata.get("content") or "").strip()
     if (is_confidential(text, metadata.get("sensitivity")) or is_injected_context_text(text)

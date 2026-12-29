@@ -14,5 +14,10 @@ def restore_guard_path(data_dir: Path) -> Path:
 def assert_restore_idle(data_dir: Path) -> None:
     """Fail closed even for a malformed or dangling interrupted-restore marker."""
     marker = restore_guard_path(data_dir)
-    if marker.exists() or marker.is_symlink():
-        raise RuntimeError("snapshot restore is unfinished; resume the reviewed restore before starting PLUR1BUS")
+    try:
+        marker.lstat()
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        raise RuntimeError("snapshot restore guard is inaccessible") from error
+    raise RuntimeError("snapshot restore is unfinished; resume the reviewed restore before starting PLUR1BUS")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import math
 import re
@@ -13,13 +14,17 @@ from pathlib import Path
 from typing import Any
 
 from .critical import critical_recall_clause, is_pending_critical_review, is_withheld_from_recall
+from .deletion_history import DeletionIndex
+from .memory_kind import memory_card
+from .tombstone import TombstoneRegistryReadError
 from .embedding_text import RAW
 from .epistemic import epistemic_recall_where_clause, is_missing_epistemic_status_column_error, is_recallable_epistemic
 from .generation import _atomic_json, _read_json_existing, _reject_symlink_components
+from .restore_guard import assert_restore_idle
 from .query_refinement import fallback_keywords, fallback_rank
 from .sensitivity import SENSITIVITY_LEVELS, is_confidential
 from .valid_time import is_entry_live, is_entry_valid_at, is_missing_validity_column_error, validity_where_clause
-from .validation import safe_memory_id
+from .validation import safe_agent_id, safe_memory_id
 from .writer_lock import serialized_memory_write
 
 
@@ -34,9 +39,13 @@ def _digest(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()[:62]
 
 
+def _copy_origin(record):
+    return record.get("originAgent"), record.get("scopeKey") or "", record.get("originId")
+
+
 def _shareable(record: dict[str, Any]) -> bool:
     """Shared pool membership does not establish the card's original chat."""
-    if is_pending_critical_review(record):
+    if not memory_card(record) or is_pending_critical_review(record):
         return False
     content = record.get("content")
     if not isinstance(content, str) or not content.strip():
@@ -206,7 +215,12 @@ class SharedPoolStore:
         embedding_fingerprint: str | None = None,
     ) -> dict[str, Any]:
         """Copy one card idempotently while preserving its private origin."""
-        if not _shareable(record):
+        source_agent = safe_agent_id(source_agent)
+        if (not _shareable(record) or record.get("status") not in ("active", "archived")
+                or record.get("agentId") not in (None, "", source_agent)
+                or not isinstance(record.get("id"), str) or not record["id"].strip()
+                or DeletionIndex.read(self.data_dir, source_agent).blocks(
+                    {**record, "originId": record["id"]}, shared=True)):
             raise ValueError("This memory cannot be shared.")
         if embedding_fingerprint is not None:
             if _known_fingerprint(embedding_fingerprint) is None or not _valid_vector(record.get('vector')):
@@ -217,12 +231,26 @@ class SharedPoolStore:
             raise RuntimeError("PLUR1BUS requires lancedb") from error
         original_id = str(record.get("id") or "")
         pool_kind = "user" if user_scope else "workspace"
-        shared_id = str(
-            uuid.uuid5(
-                uuid.NAMESPACE_URL,
-                f"plur1bus:{pool_kind}:{self._path(user_scope)}:{original_id}",
-            )
-        )
+        path = self._path(user_scope)
+        _reject_symlink_components(self.data_dir, path, message='unsafe shared pool path')
+        path.mkdir(parents=True, exist_ok=True)
+        database = lancedb.connect(str(path))
+        listed = database.list_tables()
+        table_names = getattr(listed, "tables", listed)
+        names = {str(getattr(item, "name", item)) for item in table_names}
+        old_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"plur1bus:{pool_kind}:{path}:{original_id}"))
+        origin = (source_agent, record.get("scopeKey") or "", original_id)
+        shared_id = str(uuid.uuid5(uuid.NAMESPACE_URL, json.dumps([pool_kind, str(path), *origin])))
+        # Existing copies use the old ID only if they belong to this exact origin.
+        # Never claim another agent's receipt, even after an embedding switch.
+        receipt = _read_json_existing(self._receipt_path(path, old_id), label="shared copy receipt")
+        previous = receipt.get("table") if receipt else _LEGACY_TABLE
+        if previous in names and (previous == _LEGACY_TABLE or re.fullmatch(r"memories_[0-9a-f]{64}", previous)):
+            candidates = database.open_table(previous).search().where(f"id = '{old_id}'").limit(2).to_list()
+            if len(candidates) > 1:
+                raise ValueError("ambiguous legacy shared copy")
+            if candidates and _copy_origin(candidates[0]) == origin:
+                shared_id = old_id
         shared = {
             key: value
             for key, value in record.items()
@@ -246,13 +274,6 @@ class SharedPoolStore:
         table_name = self._table_name(embedding_fingerprint)
         if embedding_fingerprint is not None:
             shared[_FINGERPRINT_COLUMN] = embedding_fingerprint
-        path = self._path(user_scope)
-        _reject_symlink_components(self.data_dir, path, message='unsafe shared pool path')
-        path.mkdir(parents=True, exist_ok=True)
-        database = lancedb.connect(str(path))
-        listed = database.list_tables()
-        table_names = getattr(listed, "tables", listed)
-        names = {str(getattr(item, "name", item)) for item in table_names}
         if table_name not in names:
             database.create_table(table_name, data=_copy_data(shared, embedding_fingerprint))
         else:
@@ -261,11 +282,13 @@ class SharedPoolStore:
             table = database.open_table(table_name)
             if embedding_fingerprint is not None and _vector_width(table) != len(shared['vector']):
                 raise ValueError('shared copy does not match its certified vector width')
+            current = table.search().where(f"id = '{shared_id}'").limit(2).to_list()
+            if current and (len(current) != 1 or _copy_origin(current[0]) != origin
+                            or current[0].get("status") != "active"
+                            or current[0].get("principalHash") != shared["principalHash"]
+                            or current[0].get("sharedScope") != pool_kind):
+                raise ValueError("ambiguous or inactive shared copy")
             self._align_copy_columns(table, shared)
-            # Idempotent copy of a card that is active in the guard-protected
-            # agent table (share_memory filters status='active'); a forgotten
-            # card cannot enter this guarded upsert, so no tombstone check is
-            # applicable here (7.4.0 contract review).
             table.merge_insert("id").when_matched_update_all().when_not_matched_insert_all().execute(
                 _copy_data(shared, embedding_fingerprint))
         self._publish_route(path, shared_id, table_name)
@@ -321,6 +344,7 @@ class SharedPoolStore:
                 and _vector_width(table) == self.embedding_dimensions)
 
     def _pools(self):
+        assert_restore_idle(self.data_dir)
         yield 'workspace-shared', self._path(False), 'workspace', self.principal.workspace_key
         if self.principal.user_key is not None:
             yield 'user-shared', self._path(True), 'user', self.principal.user_key
@@ -350,7 +374,21 @@ class SharedPoolStore:
         return _search_recall_rows(table, vector, where, expiry_where, legacy_where, limit, valid_at, fallback)
 
     def _admitted(self, path, candidates, table_name, pool_kind, principal_hash, valid_at, now_ms):
+        histories = {}
         for row in candidates:
+            agent, _, source_id = _copy_origin(row)
+            if agent or source_id:
+                try:
+                    agent = safe_agent_id(agent)
+                    if not source_id or row.get("agentId") not in (None, "", agent):
+                        continue
+                    if agent not in histories:
+                        histories[agent] = DeletionIndex.read(self.data_dir, agent)
+                    if histories[agent].blocks(row, shared=True):
+                        continue
+                except (ValueError, TypeError, TombstoneRegistryReadError) as error:
+                    _LOG.debug("shared origin unavailable (%s)", type(error).__name__)
+                    continue
             if (row.get('sharedScope') == pool_kind and row.get('principalHash') == principal_hash
                     and row.get('status') == 'active' and is_recallable_epistemic(row)
                     and not is_withheld_from_recall(row)

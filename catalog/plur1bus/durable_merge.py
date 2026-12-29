@@ -13,22 +13,24 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from .critical import can_use_for_automation, critical_recall_clause
+from .critical import critical_recall_clause
+from .merge_policy import EVIDENCE_COLUMNS, automatic_merge_enabled, compatible_users, extends_assertion, line_feeds
 from .namespaces import scope_where_clause
-from .store_session import same_store_session, store_session_clause
-from .valid_time import has_disjoint_validity_windows, normalize_validity_window
+from .sensitivity import classify_sensitivity
+from .store_session import same_store_session, source_level, store_session_clause, unique_row
+from .valid_time import normalize_validity_window
 
 
 def candidate_clause(runtime: Any, table: Any, incoming: dict[str, Any]) -> str | None:
     """Filter sessions before the ANN limit in both the automatic and explicit paths."""
     fields = runtime._schema_names(table)
-    if fields and "sessionId" not in fields:
+    if not {"sessionId", "sourceRole"} <= fields or incoming.get("sourceRole") != "user":
         return None
     session = store_session_clause(runtime, incoming)
     if not session:
         return None
     scope = scope_where_clause(runtime.scope_binding, include_legacy_private=False)
-    where = f"{scope} AND status = 'active' AND ({session})"
+    where = f"{scope} AND status = 'active' AND sourceRole = 'user' AND ({session})"
     decision = critical_recall_clause(fields)
     return f"{where} AND {decision}" if decision else where
 
@@ -38,7 +40,35 @@ def proposal_matches_session(runtime: Any, proposal: dict[str, Any]) -> bool:
     incoming = proposal.get("incomingSnapshot")
     candidate = proposal.get("candidateSnapshot")
     return (isinstance(incoming, dict) and isinstance(candidate, dict)
-            and same_store_session(runtime, incoming, candidate))
+            and compatible_users(candidate, incoming)
+            and same_store_session(runtime, incoming, candidate)
+            and (not proposal.get("automaticInputDigest") or proposal.get("state") == "applied"
+                 or automatic_merge_enabled(runtime.config)))
+
+
+def source_snapshot(row):
+    """Bind every persisted field except the computed embedding and query annotations."""
+    snapshot = {k: v for k, v in row.items() if k != "vector" and not k.startswith("_")}
+    # Adding neutral columns to an older table does not change a source.
+    for key in (*EVIDENCE_COLUMNS, "sourceMessageId", "sourceMessageRole", "sourceTurnId", "chunkGroupId"):
+        if snapshot.get(key) in (None, ""):
+            snapshot.pop(key, None)
+    return snapshot
+
+
+def checked_candidate(runtime, table, row, incoming):
+    """Do not show unproven candidates to an operator or a model."""
+    if (not same_store_session(runtime, incoming, row) or not compatible_users(row, incoming)
+            or len(row["content"]) + len(incoming["content"]) + 1 > 12_000
+            or classify_sensitivity(incoming["content"]) == "confidential"):
+        return None
+    current = unique_row(runtime, table, row.get("id"))
+    if current is None or source_snapshot(current) != source_snapshot(row):
+        return None
+    level = source_level(runtime, current)
+    if not level:
+        return None
+    return source_snapshot(current), level
 
 
 def stable_replacement_id(agent_id: str, candidate_id: str, incoming_text: str) -> str:
@@ -59,24 +89,25 @@ def valid_time_marker(record: dict[str, Any]) -> str:
 
 
 def preserves_facts(a: str, b: str, merged: str) -> bool:
-    """Conservative lexical guard: every number and non-trivial token survives."""
-    if not isinstance(merged, str) or not merged.strip(): return False
-    import re
-    tokens = lambda text: {x.lower() for x in re.findall(r"[\w.-]+", text) if len(x) > 2 or x.isdigit()}
-    target = tokens(merged)
-    return tokens(a).issubset(target) and tokens(b).issubset(target)
+    """No model-authored words. Preserve order, punctuation, units and negation."""
+    if not all(isinstance(text, str) and text.strip() for text in (a, b, merged)):
+        return False
+    left, right, result = map(line_feeds, (a, b, merged))
+    return result == left + "\n" + right or (extends_assertion(left, right) and result == right)
 
 
-def build_proposal(agent_id: str, candidate: dict[str, Any], incoming: dict[str, Any], merged_text: str) -> dict[str, Any] | None:
+def build_proposal(agent_id: str, candidate: dict[str, Any], incoming: dict[str, Any], merged_text: str,
+                   *, sensitivity: str | None = None) -> dict[str, Any] | None:
     """Build an immutable proposal or refuse unsafe/disjoint/fact-losing input."""
-    if not can_use_for_automation(candidate) or not can_use_for_automation(incoming):
-        return None
-    if has_disjoint_validity_windows(candidate, incoming) or not preserves_facts(str(candidate.get("content") or ""), str(incoming.get("content") or ""), merged_text):
+    if (not compatible_users(candidate, incoming) or sensitivity not in ("banal", "personal")
+            or not preserves_facts(candidate["content"], incoming["content"], merged_text)
+            or classify_sensitivity(merged_text) == "confidential"):
         return None
     replacement_id = stable_replacement_id(agent_id, str(candidate.get("id") or ""), str(incoming.get("content") or ""))
     return {"proposalId": str(uuid.uuid4()), "state": "proposed", "agentId": agent_id,
             "candidateId": str(candidate.get("id") or ""), "replacementId": replacement_id,
             "candidateSnapshot": candidate, "incomingSnapshot": incoming, "mergedText": merged_text,
+            "candidateSensitivity": sensitivity,
             "mergedFrom": [str(candidate.get("id") or ""), valid_time_marker(candidate)]}
 
 

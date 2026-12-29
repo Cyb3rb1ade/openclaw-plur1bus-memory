@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .agent_options import option_row
+
 from collections.abc import Mapping, Sequence
 import logging
 import math
@@ -31,7 +33,7 @@ def resolve_knowledge_fallbacks(schicht15: Mapping | None, agent_id: str | None 
     """An explicit agent list replaces the global order, including the empty list."""
     settings = schicht15 if isinstance(schicht15, Mapping) else {}
     agents = settings.get("agents")
-    row = agents.get(agent_id) if agent_id and isinstance(agents, Mapping) else None
+    row = option_row(agents, agent_id) if agent_id else None
     values = row if isinstance(row, Mapping) and "knowledgeFallbackModels" in row else settings
     raw = values.get("knowledgeFallbackModels")
     return list(dict.fromkeys(name for name in raw if display_model(name))) if isinstance(raw, list) else []
@@ -41,7 +43,7 @@ def resolve_knowledge_budget(schicht15: Mapping | None, agent_id: str | None = N
     """Resolve a per-agent limit, the global limit or the fallback for an invalid leaf."""
     settings = schicht15 if isinstance(schicht15, Mapping) else {}
     agents = settings.get("agents")
-    row = agents.get(agent_id) if agent_id and isinstance(agents, Mapping) else None
+    row = option_row(agents, agent_id) if agent_id else None
     own = isinstance(row, Mapping) and "knowledgeMaxTokens" in row
     source, values = ("agent", row) if own else ("global", settings)
     cap = values.get("knowledgeMaxTokens")

@@ -23,7 +23,8 @@ class RetrievalError(ValueError):
 
 
 def _owned(job, view, actor):
-    return job.get("actor") == actor and job.get("profile") == view.profile and job.get("home") == str(view.hermes_home)
+    return (job.get("actor") == actor and job.get("profile") == view.profile
+            and job.get("home") == str(view.hermes_home) and job.get("agent") == view.agent_id)
 
 
 def retrieval_options(view, actor) -> dict[str, Any]:
@@ -31,8 +32,9 @@ def retrieval_options(view, actor) -> dict[str, Any]:
     from sys import platform
     from .retrieval_admin import (public_config, gemma_default_target, shared_litert_target,
                                   EMBEDDING_PROVIDERS, RERANKER_PROVIDERS)
+    from .reranker_settings import public_presets
     litert = shared_litert_target(view)
-    return {"embedding": public_config(view.config.get("embedding", {})),
+    return {**public_presets(view), "embedding": public_config(view.config.get("embedding", {})),
             "reranker": public_config(view.config.get("reranker", {})),
             "embeddingProviders": [provider for provider in EMBEDDING_PROVIDERS if provider != "litert-lm" or litert],
             "rerankerProviders": RERANKER_PROVIDERS, "sharedLitert": litert,
@@ -43,8 +45,10 @@ def retrieval_options(view, actor) -> dict[str, Any]:
 
 def retrieval_preview(view, actor, *, kind, target, job_id="") -> dict[str, Any]:
     """Pin an explicit target and scope; preview does not load models or write data."""
-    from .retrieval_admin import context_revision, embedding_migration_plan, validate_target
+    from .retrieval_admin import (context_revision, embedding_migration_plan, validate_target,
+                                 embedding_credential_effect, config_path)
     revision = context_revision(view)
+    effect = "none"
     try:
         if kind == "activate":
             with _nonce_lock:
@@ -55,9 +59,21 @@ def retrieval_preview(view, actor, *, kind, target, job_id="") -> dict[str, Any]
                 target, plan = job["target"], job["plan"]
         else:
             target = validate_target(kind.removesuffix("-prepare"), target)
+            if kind == "reranker":
+                from .reranker_settings import reviewed_target
+                effect = reviewed_target(view, target)[3]
+            if kind == "embedding":
+                effect = embedding_credential_effect(view, target)
             if kind == "embedding-prepare" and target["provider"] != "local-onnx":
                 raise RetrievalError(422, "only_local_onnx_is_prepared")
             plan = embedding_migration_plan(view, target) if kind == "embedding" else None
+        progress = None
+        if plan:
+            from .reembed_staged import staged_reembed_progress
+            progress = staged_reembed_progress(plan, view.data_dir, view.agent_id,
+                {**view.config, "embedding": target, "hermesHome": config_path(view).parents[2]})
+            if kind == "activate" and progress["completion"] != "staged":
+                raise RetrievalError(409, "reviewed_stage_required")
         nonce = secrets.token_urlsafe(32)
         with _nonce_lock:
             now = time.monotonic()
@@ -68,9 +84,10 @@ def retrieval_preview(view, actor, *, kind, target, job_id="") -> dict[str, Any]
                 raise RetrievalError(429, "too_many_reviews")
             _retrieval_reviews[nonce] = {"actor": actor, "revision": revision, "target": target,
                 "plan": plan, "kind": kind, "expires": now + _NONCE_TTL_SECONDS,
-                "profile": view.profile, "home": str(view.hermes_home)}
+                "profile": view.profile, "home": str(view.hermes_home), "agent": view.agent_id}
         return {"nonce": nonce, "kind": kind, "profile": view.profile, "agentId": view.agent_id,
-                "target": target, "cards": plan["sourceCards"] if plan else (0 if kind == "embedding" else None),
+                "target": target, "credentialEffect": effect, "progress": progress,
+                "cards": plan["sourceCards"] if plan else (0 if kind == "embedding" else None),
                 "planId": plan["planId"] if plan else None,
                 "vectorBytes": plan["sourceCards"] * target["dimensions"] * 4 if plan else None,
                 "requiresStoppedRuntimes": kind != "embedding-prepare",
@@ -86,6 +103,7 @@ def _run_retrieval_job(identifier: str, view: Any) -> None:
     from .retrieval_admin import (context_revision, prepare_embedding, prepare_reranker, save_empty_embedding,
                                                  save_reranker, stage_embedding)
     from .generation import activate_staged_generation
+    from .reembed_staged import ReembedProviderPause
     with _nonce_lock:
         job = _retrieval_jobs[identifier]
         job["status"] = "running"
@@ -110,11 +128,18 @@ def _run_retrieval_job(identifier: str, view: Any) -> None:
             else:
                 result = stage_embedding(view, job["target"], job["plan"], progress, revision=job["revision"])
         else:
+            from .retrieval_backup import require_verified_backup
             result = activate_staged_generation(job["plan"], view.data_dir, view.agent_id,
-                {**view.config, "embedding": job["target"]}, approved_plan_id=job["plan"]["planId"])
+                {**view.config, "embedding": job["target"]}, approved_plan_id=job["plan"]["planId"],
+                verify_backup=lambda: require_verified_backup(view, job["plan"]))
             result = {"activated": result["activated"], "restartRequired": True}
         with _nonce_lock:
             job.update(status="done", result=result)
+    except ReembedProviderPause as pause:
+        with _nonce_lock:
+            job.update(status="failed", error="provider_paused", progress={
+                "pauseKind": pause.kind, "cursor": pause.cursor, "cards": pause.cards,
+                "retryAfterMs": pause.retry_after_ms})
     except Exception as error:
         # Fixed codes only: inference exceptions may contain keys or memory text.
         code = "runtime_active" if "runtime lease" in str(error) else "retrieval_job_failed"

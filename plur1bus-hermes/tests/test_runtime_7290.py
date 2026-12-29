@@ -47,6 +47,8 @@ def test_pending_cannot_starve_search_or_be_expanded(runtime):
 
 
 def test_reviewed_proposal_cannot_retire_newly_disputed_source(runtime):
+    # Merge consent requires the canonical row and its original protection record.
+    del runtime._domain.on_memory
     source = runtime._remember("Alpha project", "session", "user")
     proposal = runtime.create_merge_proposal("Beta facts", "session")
     runtime._domain._conflicted_ids = lambda _: {source}

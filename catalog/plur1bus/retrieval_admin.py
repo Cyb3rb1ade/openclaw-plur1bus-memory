@@ -5,11 +5,8 @@ import hashlib
 import json
 import math
 import re
-import shutil
-import tempfile
 from pathlib import Path
 from types import SimpleNamespace
-from urllib.parse import urlsplit
 
 from .generation import _atomic_json, _reject_symlink_components
 from .namespaces import binding_from_scope, normalize_scope_context, resolve_namespace_routes
@@ -97,8 +94,10 @@ def public_config(config: dict) -> dict:
     result = {key: value for key, value in config.items() if key in FIELDS}
     url = str(result.get("baseUrl") or "")
     if url:
-        parts = urlsplit(url)
-        if parts.username or parts.password or parts.query or parts.fragment:
+        from .runtime import _retrieval_endpoint
+        try:
+            _retrieval_endpoint(url)
+        except ValueError:
             result.pop("baseUrl", None)
     return result
 
@@ -136,10 +135,8 @@ def validate_target(kind: str, value: dict) -> dict:
     if result.get("baseUrl"):
         if kind == "reranker" and result["provider"] not in {"omlx", "openai-compatible"}:
             raise ValidationError("only compatible endpoint rerankers accept a custom base URL")
-        url = urlsplit(result["baseUrl"])
-        if (url.scheme not in {"http", "https"} or not url.hostname or url.username or url.password
-                or url.query or url.fragment or (url.scheme == "http" and url.hostname not in {"localhost", "127.0.0.1", "::1"})):
-            raise ValidationError("use HTTPS or a loopback URL without credentials or query")
+        from .runtime import _retrieval_endpoint
+        _retrieval_endpoint(result["baseUrl"])
     if result["provider"] == "openai-compatible" and not result.get("baseUrl"):
         raise ValidationError("an explicit endpoint is required")
     if "dtype" in result and (kind != "embedding" or result.get("model") != "google/embeddinggemma-2"):
@@ -223,6 +220,34 @@ def shared_litert_target(view) -> dict | None:
     except ValidationError:
         # Long custom roots can configure a shorter socket through the operator CLI.
         return None
+
+
+def embedding_credential_effect(view, target: dict) -> str:
+    """Guard a change of service even when a client omits the old key binding."""
+    from .runtime import _omlx_config
+    def binding(record):
+        provider = record.get("provider")
+        if provider == "openai-compatible":
+            return (provider, str(record.get("baseUrl") or "https://api.openai.com/v1").rstrip("/"),
+                    record.get("apiKeyEnv") or "PLUR1BUS_EMBEDDING_API_KEY")
+        if provider == "omlx":
+            effective = _omlx_config(record)
+            return provider, effective["baseUrl"].rstrip("/"), effective["apiKeyEnv"]
+        return None
+    after = binding(target)
+    if not after:
+        return "none"
+    current = view.config.get("embedding") or {}
+    before = binding(current)
+    if before and after[:2] == before[:2]:
+        if current.get("apiKey") and not target.get("apiKeyEnv"):
+            raise ValidationError("configure a named credential before switching an inline-key embedding")
+        return "same-target" if after[2] and after[2] == before[2] else "replace-target"
+    if before and after[2] and before[2] == after[2]:
+        raise ValidationError("select a separate credential for the new embedding service")
+    if after[0] == "openai-compatible" and after[1] != "https://api.openai.com/v1" and not target.get("apiKeyEnv"):
+        raise ValidationError("select an explicit credential for a custom embedding address")
+    return "replace-target" if before else "none"
 
 
 def embedding_migration_plan(view, target: dict) -> dict | None:
@@ -322,11 +347,13 @@ def save_reranker(view, target: dict, revision: str) -> dict:
     with exclusive_generation_lease(view.data_dir), writer_lock(view.data_dir):
         if context_revision(view) != revision:
             raise ValidationError("configuration changed; review again")
+        from .reranker_settings import reviewed_target
+        target, presets, last, _ = reviewed_target(view, target)
         if target["provider"] != "disabled":
             from .runtime import RerankerBackend
             # The public rerank method deliberately fails open; settings must
             # instead fail closed when this explicit synthetic smoke test fails.
-            backend = RerankerBackend(target, view.hermes_home)
+            backend = RerankerBackend(target, view.hermes_home, credential_home=config_path(view).parents[2])
             try:
                 ranked = backend._rerank_with(target, "test", [{"content": "test"}])
             finally:
@@ -347,6 +374,11 @@ def save_reranker(view, target: dict, revision: str) -> dict:
         # Keep the effective vector space when opting out of central routing.
         updated = {**original, "embedding": view.config["embedding"], "reranker": target,
                    "retrieval": {**original.get("retrieval", {}), "mode": "plur1bus"}}
+        # Keep only inactive presets here. The active choice remains the sole runtime input.
+        presets.pop(target["provider"], None)
+        updated["rerankerPresets"] = presets
+        if last:
+            updated["lastReranker"] = last
         _atomic_json(path, updated)
         return {"saved": True, "restartRequired": True, "backup": had_config}
 
@@ -360,22 +392,13 @@ def stage_embedding(view, target: dict, plan: dict, progress, *, revision: str |
     with exclusive_generation_lease(view.data_dir), writer_lock(view.data_dir):
         if revision is not None and context_revision(view) != revision:
             raise ValidationError("configuration changed; review again")
-        source, _ = _validate_plan(plan, view.data_dir, view.agent_id, config, None)
-        backup_root = Path(view.data_dir).resolve() / "state" / view.agent_id / "retrieval-backups"
-        _reject_symlink_components(Path(view.data_dir).resolve(), backup_root, message="unsafe backup path")
-        backup_root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        # A fresh complete copy precedes any staging writes. Failed copies are
-        # retained for inspection and are never represented as complete backups.
-        for item in source.rglob("*"):
-            if item.is_symlink():
-                raise ValidationError("source backup contains a symlink")
-        backup = Path(tempfile.mkdtemp(prefix=plan["planId"] + "-", dir=backup_root))
-        shutil.copytree(source, backup / "database")
-        _atomic_json(backup / "snapshot.json", {"plan": plan, "complete": True})
+        from .retrieval_backup import ensure_source_backup
+        _validate_plan(plan, view.data_dir, view.agent_id, config, None)
+        reused = ensure_source_backup(view, plan)
         while True:
             result = apply_staged_reembed(plan, view.data_dir, view.agent_id, config, batch_size=100)
             progress({"cursor": result["cursor"], "cards": result["cards"]})
             if result["completion"] == "staged":
                 break
         _validate_complete(plan, view.data_dir, view.agent_id, config, None)
-        return {"validated": True, "active": False, "cards": result["cards"], "backup": True}
+        return {"validated": True, "active": False, "cards": result["cards"], "backup": True, "backupReused": reused}

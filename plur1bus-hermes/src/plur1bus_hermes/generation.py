@@ -7,11 +7,13 @@ import hashlib
 import json
 import os
 from .file_io import replace_file, sync_parent
+from .file_lock import open_existing
+from .restore_guard import assert_restore_idle
 import re
 import stat
 import tempfile
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from .namespaces import NamespaceRoute
 from .runtime_lease import exclusive_generation_lease
@@ -154,12 +156,17 @@ def _read_json_existing(path: Path, *, label: str) -> dict[str, Any] | None:
         return None
     except OSError as error:
         raise ValidationError(f"generation {label} is unavailable") from error
-    if stat.S_ISLNK(details.st_mode) or not stat.S_ISREG(details.st_mode):
+    if (not stat.S_ISREG(details.st_mode) or details.st_nlink != 1
+            or getattr(details, "st_file_attributes", 0) & 0x400):
         raise ValidationError(f"generation {label} is unsafe")
     try:
-        if path.stat().st_size > _MAX_STATE_BYTES:
-            raise ValidationError(f"generation {label} is oversized")
-        value = json.loads(path.read_text(encoding="utf-8"))
+        with os.fdopen(open_existing(path), "rb") as stream:
+            raw = stream.read(_MAX_STATE_BYTES + 1)
+            if len(raw) > _MAX_STATE_BYTES:
+                raise ValidationError(f"generation {label} is oversized")
+            if not os.path.samestat(details, os.fstat(stream.fileno())):
+                raise ValidationError(f"generation {label} changed")
+            value = json.loads(raw.decode("utf-8"))
     except ValidationError:
         raise
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
@@ -180,7 +187,8 @@ def _source_route(data_dir: Path, agent_id: str, route: str, depth: int = 0, *, 
     prior = _read_json_existing(_journal_path(data_dir, agent_id, match[1], namespace), label="source journal")
     if prior is None or prior.get("state") != "verified":
         raise ValidationError("generation source journal is not verified")
-    manifest = _manifest_valid(prior.get("manifest"), data_dir, agent_id, depth + 1, namespace=namespace)
+    manifest = _journal_valid(prior, data_dir, agent_id, depth=depth + 1,
+                              require_verified=True, namespace=namespace)["manifest"]
     if manifest["targetRoute"] != route:
         raise ValidationError("generation source journal route mismatch")
     return Path(route)
@@ -213,12 +221,15 @@ def _manifest_valid(manifest: Any, data_dir: Path, agent_id: str, depth: int = 0
     _reject_symlink_components(_root(data_dir), target, message="generation target route is unsafe")
     if str(manifest.get("sourceRoute") or "") != str(source) or str(manifest.get("targetRoute") or "") != str(target):
         raise ValidationError("generation manifest route does not match canonical generation")
-    if not target.is_dir() or target.resolve() != target or not isinstance(manifest.get("sourcePin"), str) or not manifest["sourcePin"]:
+    _reject_symlink_components(target, target / "memories.lance", message="generation table route is unsafe")
+    if (not (target / "memories.lance").is_dir() or target.resolve() != target
+            or not isinstance(manifest.get("sourcePin"), str) or not manifest["sourcePin"]):
         raise ValidationError("generation manifest route or source pin is invalid")
     return manifest
 
 
-def _journal_valid(value: Any, data_dir: Path, agent_id: str, *, require_verified: bool, namespace: str | None = None) -> dict[str, Any]:
+def _journal_valid(value: Any, data_dir: Path, agent_id: str, *, require_verified: bool,
+                   namespace: str | None = None, depth: int = 0) -> dict[str, Any]:
     if not isinstance(value, dict) or value.get("state") not in {"prepared", "pointer_swapped", "verified"}:
         raise ValidationError("generation journal is invalid")
     if require_verified and value["state"] != "verified":
@@ -226,9 +237,14 @@ def _journal_valid(value: Any, data_dir: Path, agent_id: str, *, require_verifie
     plan, manifest = value.get("plan"), value.get("manifest")
     if not isinstance(plan, dict) or not isinstance(manifest, dict):
         raise ValidationError("generation journal is invalid")
-    checked = _manifest_valid(manifest, data_dir, agent_id, namespace=namespace)
-    from .reembed_staged import _embedding_fingerprint
-    if (plan.get("planId") != checked["planId"] or plan.get("agentId") != agent_id
+    checked = _manifest_valid(manifest, data_dir, agent_id, depth, namespace=namespace)
+    from .reembed_staged import _embedding_fingerprint, _plan_id
+    version, cards = plan.get("planVersion"), plan.get("sourceCards")
+    if (type(version) is not int or version not in (1, 2)
+            or type(cards) is not int or cards < 0 or not isinstance(plan.get("sourceVersion"), str)
+            or _plan_id(version, checked["sourceRoute"], agent_id, plan["sourceVersion"],
+                        checked["sourcePin"], checked["embeddingFingerprint"], cards) != checked["planId"]
+            or plan.get("planId") != checked["planId"] or plan.get("agentId") != agent_id
             or plan.get("sourceFingerprint") != checked["sourcePin"]
             or plan.get("sourceRoute") != checked["sourceRoute"] or plan.get("targetRoute") != checked["targetRoute"]
             or plan.get("targetEmbedding") != _embedding_fingerprint({"embedding": checked["selectedEmbedding"]})):
@@ -237,8 +253,11 @@ def _journal_valid(value: Any, data_dir: Path, agent_id: str, *, require_verifie
 
 
 def _read_pointer_raw(data_dir: Path, agent_id: str, *, require_verified: bool, namespace: str | None = None) -> dict[str, Any] | None:
-    value = _read_json_existing(_pointer(data_dir, agent_id, namespace), label="pointer")
+    assert_restore_idle(data_dir)
+    pointer = _pointer(data_dir, agent_id, namespace)
+    value = _read_json_existing(pointer, label="pointer")
     if value is None:
+        _reject_retired_source(pointer.parent, None)
         return None
     manifest = _manifest_valid(value, data_dir, agent_id, namespace=namespace)
     journal_value = _read_json_existing(_journal_path(data_dir, agent_id, str(manifest["planId"]), namespace), label="journal")
@@ -247,7 +266,27 @@ def _read_pointer_raw(data_dir: Path, agent_id: str, *, require_verified: bool, 
     journal = _journal_valid(journal_value, data_dir, agent_id, require_verified=require_verified, namespace=namespace)
     if journal["manifest"].get("digest") != manifest["digest"]:
         raise ValidationError("generation pointer does not match journal")
+    _reject_retired_source(pointer.parent, manifest["targetRoute"])
     return manifest
+
+
+def _reject_retired_source(directory, route):
+    """A missing or older pointer must never revive a retired source."""
+    try:
+        entries = list(directory.iterdir())
+    except FileNotFoundError:
+        return
+    for path in entries:
+        if not re.fullmatch(r"journal-[a-f0-9]{24}\.json", path.name):
+            continue
+        journal = _read_json_existing(path, label="journal")
+        if journal is None or journal.get("state") not in ("prepared", "pointer_swapped", "verified"):
+            raise ValidationError("unavailable generation journal")
+        if journal["state"] == "prepared":
+            continue
+        selected = journal.get("manifest")
+        if (not isinstance(selected, dict) or route is None or selected.get("sourceRoute") == route):
+            raise ValidationError("active generation pointer is missing or retired")
 
 
 def read_generation(data_dir: Path, agent_id: str, namespace: str | None = None) -> dict[str, Any] | None:
@@ -280,6 +319,15 @@ def resolve_generation_route(data_dir: Path, agent_id: str, canonical_route: Nam
         canonical_route.name, Path(manifest["targetRoute"]), canonical_route.writable,
         manifest["embeddingFingerprint"], int(manifest["selectedEmbedding"]["dimensions"]),
     )
+
+
+def current_memory_writer(runtime) -> bool:
+    """Verify the runtime still owns the exact live route before a destructive write."""
+    from .namespaces import resolve_namespace_routes
+
+    route, _ = resolve_namespace_routes(runtime.data_dir, runtime.agent_id, getattr(runtime, "config", {}))
+    _reject_symlink_components(runtime.data_dir, route.path / "memories.lance", message="unsafe memory writer route")
+    return route == getattr(runtime, "_writer_route", route)
 
 
 def _non_vector_identity(rows: list[dict[str, Any]]) -> list[str]:
@@ -342,8 +390,10 @@ def _activation_preconditions(plan: Mapping[str, Any], data_dir: Path, agent_id:
     _manifest(plan, source, _target_for(source, agent_id, approved), agent_id, config)
 
 
-def activate_staged_generation(plan: Mapping[str, Any], data_dir: Path, agent_id: str, target_config: Mapping[str, Any], *, approved_plan_id: str, connect: Any = None) -> dict[str, Any]:
-    """Atomically activate one validated staged target; source stays untouched."""
+def activate_staged_generation(plan: Mapping[str, Any], data_dir: Path, agent_id: str,
+                               target_config: Mapping[str, Any], *, approved_plan_id: str, connect: Any = None,
+                               verify_backup: Callable[[], None] | None = None) -> dict[str, Any]:
+    """Activate a validated target after any caller-required backup check under lock."""
     agent_id = safe_agent_id(agent_id)
     _activation_preconditions(plan, data_dir, agent_id, target_config, approved_plan_id)
     namespace = generation_namespace(target_config)
@@ -360,11 +410,15 @@ def activate_staged_generation(plan: Mapping[str, Any], data_dir: Path, agent_id
                     # immutable pointer+journal identity, not table equality, proves idempotence.
                     verified = read_generation(data_dir, agent_id, namespace)
                     if verified.get("digest") == manifest["digest"]:
+                        if verify_backup is not None:
+                            verify_backup()
                         return {"activated": True, "idempotent": True, "planId": approved_plan_id, "targetRoute": str(target)}
                     if verified["targetRoute"] != str(source):
                         raise ValidationError("a different generation is already active")
                 # Revalidate exclusively under the stage lock immediately before publication.
                 source, target = _validate_complete(plan, data_dir, agent_id, target_config, connect)
+                if verify_backup is not None:
+                    verify_backup()
                 journal = _journal_path(data_dir, agent_id, approved_plan_id, namespace)
                 existing = _read_json_existing(journal, label="journal")
                 if existing is not None:

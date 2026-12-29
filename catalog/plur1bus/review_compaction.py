@@ -8,58 +8,36 @@ import logging
 import math
 import uuid
 
-from .critical import can_use_for_automation
 from .durable_merge import preserves_facts
 from .feature_profiles import parity_feature_enabled
+from .merge_policy import blocked_for_merge as _blocked
+from .merge_policy import compatible_users, extends_assertion, is_synthesis, line_feeds, similar_vectors
 from .namespaces import scope_where_clause
 from .review_store import MAX_MERGES, Unavailable, open_reviews
 from .sensitivity import SENSITIVITY_LEVELS, classify_sensitivity
-from .tombstone import archive_card_atomically, archive_path_for, find_blocking_tombstone_for_capture
+from .tombstone import archive_card_atomically, archive_path_for
 from .validation import safe_memory_id
 
 _LOG = logging.getLogger(__name__)
 
 
 def _text(source):
-    return " ".join(source.row["content"].split())
+    return line_feeds(source.row["content"])
 
 
 def _compatible(a, b):
     """Only same-origin pairs with matching time windows, trust and explicit ACL are comparable."""
-    from .review_sources import _merge_key
-    if not a or not b or "confidential" in {a.sensitivity, b.sensitivity}:
-        return False
-    ka, kb = _merge_key(a), _merge_key(b)
-    return (ka[0] == kb[0] and ka[2:] == kb[2:] and ka[1] != kb[1]
-            and not a.row.get("chunkGroupId") and not a.row.get("sourceTurnId")
-            and a.row.get("sourceRole") in ("user", "note", "merge")
-            and a.row["type"] in {"observation", "fact", "note"}
-            and max(len(ka[1]), len(kb[1])) <= 6000)
-
-
-def _similar(a, b, threshold):
-    left, right = a.row.get("vector"), b.row.get("vector")
-    if (not left or not right or len(left) != len(right)
-            or any(type(value) not in (float, int) for values in (left, right) for value in values)):
-        return False
-    scale = math.hypot(*left) * math.hypot(*right)
-    return (math.isfinite(scale) and scale > 0 and
-            sum(x*y for x, y in zip(left, right, strict=True)) / scale >= threshold)
-
-
-def _blocked(domain, selector, text):
-    binding = selector.binding
-    return find_blocking_tombstone_for_capture(domain.data_dir, {
-        "agentId": domain.agent_id, "text": text, "scope": selector.scope_type, "scopeKey": selector.scope_key,
-        "workspaceIdentity": binding.workspace, "userPrincipal": binding.user,
-        "platform": binding.platform, "chat": binding.chat,
-    }) is not None
+    return (a and b and a.merge_eligible and b.merge_eligible and a.classified and b.classified
+            and a.address == b.address
+            and "confidential" not in (a.sensitivity, b.sensitivity)
+            and compatible_users(a.row, b.row, review=True)
+            and max(len(_text(a)), len(_text(b))) <= 6000)
 
 
 def validate_text(domain, a, b, merged):
     """Require complete source evidence. A model cannot supply IDs, owners or a decision."""
     if not (_compatible(a, b) and isinstance(merged, str) and 0 < len(merged) <= 12_000
-            and merged == merged.strip() and _text(a) in _text(b)
+            and merged == merged.strip() and extends_assertion(_text(a), _text(b))
             and len(merged) > len(_text(a)) and preserves_facts(_text(a), _text(b), merged)
             and classify_sensitivity(merged) != "confidential"
             and domain.capture_review_type({"content": merged, "sourceRole": "merge"}) == "observation"):
@@ -94,11 +72,11 @@ def stage_compatible(domain, selector, ids):
             for row in store.pending(selector.scope_key, kind="merge"):
                 reserved.update(json.loads(row["draft"])["ids"])
     for a, b in combinations(sources.values(), 2):
-        if not _compatible(a, b) or not _similar(a, b, threshold):
+        if not _compatible(a, b) or not similar_vectors(a.row.get("vector"), b.row.get("vector"), threshold):
             continue
         if len(_text(a)) > len(_text(b)):
             a, b = b, a
-        if _text(a) not in _text(b):
+        if not extends_assertion(_text(a), _text(b)):
             hints += 1
             continue
         if not backend or attempts >= 5 or not domain.experience.allows_model("merge-decision"):
@@ -175,7 +153,11 @@ def apply_compatible(who, a, b, draft, vector):
         _require(all(current.get(k) and current[k].revision == old.revision
                      and current[k].row.get("vector") == old.row.get("vector")
                      for k, old in zip(ids, (a, b), strict=True)) and replacement
+                 and replacement.merge_eligible and replacement.classified
                  and replacement.sensitivity == level and replacement.row["content"] == text
+                 and is_synthesis(replacement.row) and replacement.row.get("sessionId") == a.row.get("sessionId")
+                 and all((replacement.row.get(k) or 0) == (a.row.get(k) or 0)
+                         for k in ("validFrom", "validUntil", "expiresAt"))
                  and json.loads(replacement.row["mergedFrom"]) == ids)
         replacement.visible_to(who)
         table, _ = runtime._table(create=False)

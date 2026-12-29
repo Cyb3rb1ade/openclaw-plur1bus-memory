@@ -36,7 +36,7 @@ def _command_proof(event, who, bot):
     raw = getattr(event, "raw_message", None)
     user, chat = getattr(raw, "from_user", None), getattr(raw, "chat", None)
     text = getattr(raw, "text", None)
-    if (not isinstance(text, str) or len(text) > 512 or text != getattr(event, "text", None)
+    if (not isinstance(text, str) or len(text) > 4096 or text != getattr(event, "text", None)
             or getattr(raw, "forward_origin", None) or getattr(raw, "via_bot", None)
             or getattr(raw, "sender_chat", None) or getattr(raw, "message_thread_id", None)
             or getattr(user, "is_bot", True) or str(getattr(user, "id", "")) != who.user_id
@@ -45,11 +45,16 @@ def _command_proof(event, who, bot):
             or getattr(chat, "type", None) != "private" or str(chat.id) != who.chat_id):
         return None
     parts = text.split()
-    if len(parts) < 2:
+    if not parts:
         return None
     name, suffix, target = parts[0].partition("@")
-    if name.lower() != "/plur1bus" or suffix and (
-            not target or target.lower() != str(getattr(bot, "username", "")).lower()):
+    if suffix and (not target or target.lower() != str(getattr(bot, "username", "")).lower()):
+        return None
+    from plur1bus_hermes.wiki import command_proof
+    wiki = command_proof(name + text[len(parts[0]):])
+    if wiki:
+        return wiki
+    if len(text) > 512 or len(parts) < 2 or name.lower() != "/plur1bus":
         return None
     return hashlib.sha256(" ".join([parts[1].lower(), *parts[2:]]).encode()).digest()
 
@@ -229,7 +234,37 @@ class TelegramReviews:
         task = asyncio.get_running_loop().create_task(self._dispatch_reviews(gateway, source, identity, review_id))
         self._track_dispatch(task)
 
-    async def _dispatch_reviews(self, gateway, source, identity, review_id):
+    def _morning_pickup(self, gateway, source, runtime):
+        """Use the existing opt-in timer only. Never persist or infer a destination."""
+        from plur1bus_hermes.morning_store import options
+        if not hasattr(self, "_review_routes") or not options(runtime):
+            return None
+        candidate = self._review_routes.telegram_candidate(gateway, source)
+        if not candidate:
+            return None
+        who = candidate.identity
+        binding = self._review_bots.get(candidate.adapter())
+        if not binding or not self._current_binding(candidate.adapter(), binding, who):
+            return None
+
+        def target(current):
+            return (current.agent_id, current.config.get("_hermesProfile"), current.config.get("hermesHome"),
+                    current.data_dir, current._writer_route.path, current._domain.workspace_dir)
+
+        installed = target(runtime)
+
+        def permitted(current):
+            return (self._review_routes.background_authorized(candidate)
+                    and self._current_binding(candidate.adapter(), binding, who)
+                    and self._hermes_home() == binding[1] and self._background_enabled(current)
+                    and bool(options(current)) and target(current) == installed)
+
+        async def pickup(live_gateway):
+            if live_gateway is candidate.gateway() and self._review_routes.background_authorized(candidate):
+                await self._dispatch_reviews(live_gateway, candidate.source, who, "morning", guard=permitted)
+        return pickup
+
+    async def _dispatch_reviews(self, gateway, source, identity, review_id, *, guard=None):
         if (self._host_platform(source) != "telegram"
                 or str(getattr(source, "chat_id", "")) != identity.chat_id
                 or str(getattr(source, "user_id", "")) != identity.user_id
@@ -248,12 +283,13 @@ class TelegramReviews:
             return
         try:
             who = self._review_scope(runtime, identity)
-            if not self._current_binding(adapter, route, who):
+            if not self._current_binding(adapter, route, who) or guard and not guard(runtime):
                 return
             cards = await self._delivery_step(runtime, _review, runtime, who, "send", review_id)
             for n, card in enumerate(cards):
                 try:
-                    if gateway._adapter_for_source(source) is not adapter or not self._current_binding(adapter, route, who):
+                    if (gateway._adapter_for_source(source) is not adapter or not self._current_binding(adapter, route, who)
+                            or guard and not guard(runtime)):
                         raise ValueError("Telegram route changed")
                     await bot.send_message(chat_id=who.chat_id, text=card["text"], reply_markup=_markup(card),
                                            parse_mode=None, disable_web_page_preview=True, protect_content=True)

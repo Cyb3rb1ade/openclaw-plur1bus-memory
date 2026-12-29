@@ -832,3 +832,104 @@ def test_scheduled_merge_uses_the_hermes_profile_and_its_aliased_agent(client, t
     client.restart()
     card, = client.send()
     assert TEXT in card["text"]
+
+
+@pytest.mark.parametrize("role", ["tool", "", "migration", "unknown", "note", "merge"])
+def test_unattributed_duplicates_do_not_become_proposals_or_notifications(client, role):
+    from unittest.mock import Mock
+    client.create(sourceRole=role)
+    client.create(sourceRole=role)
+    client.create(TEXT + " Includes holidays.", sourceRole=role)
+    backend = Mock()
+    client.domain.set_llm_backend(backend)
+    report = client.domain.run_consolidation(client.database.open_table("memories"),
+                                             acl_bindings=client.binding.as_dict())
+    assert report["duplicateGroups"] == [] and report["mergeProposals"] == 0
+    assert not report["pendingMergeReviews"] and not client.send()
+    backend.complete_json.assert_not_called()
+
+
+@pytest.mark.parametrize("role,author", [("user", "User"), ("assistant", "Assistant")])
+def test_duplicate_reviews_are_author_labelled_and_only_tolerate_line_endings(client, role, author):
+    old = client.create("Backup\r\nMonday", sourceRole=role)
+    keep = client.create("Backup\nMonday", sourceRole=role)
+    for variant in ("Backup Monday", "Backup  Monday", "backup\nMonday", "Backup\nMonday "):
+        assert not client.stage([[old, client.create(variant, sourceRole=role)]])
+    assert client.stage([[old, keep]]) == 1
+    card, = client.send()
+    assert card["text"].count(author) >= 2
+    client.database.open_table("memories").update(where=f"id = '{keep}'", values={"sourceRole": "tool"})
+    client.click(button(card))
+    assert all(row["status"] == "active" for row in client.rows().values())
+
+
+def test_mixed_origins_and_different_proofs_are_excluded_from_persisted_duplicate_groups(client):
+    keys = [client.create(sourceRole=role, sourceUrl=url) for role, url in
+            (("user", "a"), ("user", "b"), ("assistant", "a"), ("user", "a"))]
+    report = client.domain.run_consolidation(client.database.open_table("memories"),
+                                             acl_bindings=client.binding.as_dict())
+    assert report["duplicateGroups"] == [[keys[0], keys[3]]]
+    assert report["mergeProposals"] == report["pendingMergeReviews"] == 1
+    assert not client.stage([[keys[0], keys[1]]])
+
+
+@pytest.mark.parametrize("mode", ["swapped", "negation", "extra", "number"])
+def test_review_cannot_rewrite_participants_or_insert_model_facts(client, mode):
+    from unittest.mock import Mock
+    source = "Mara helps Jonas."
+    detail = source + " The limit is 50 MB."
+    client.create(source)
+    client.create(detail)
+    changed = {"swapped": detail.replace(source, "Jonas helps Mara."),
+               "negation": detail.replace("helps", "never helps"),
+               "extra": detail + " Another service is approved.",
+               "number": detail.replace("50", "-50")}[mode]
+    backend = Mock()
+    backend.available.return_value = True
+    backend.complete_json.return_value = {"merge": True, "reason": "test", "mergedText": changed}
+    client.domain.set_llm_backend(backend)
+    client.domain.config["merging"] = {"enabled": True}
+    report = client.domain.run_consolidation(client.database.open_table("memories"),
+                                             acl_bindings=client.binding.as_dict())
+    assert not report["pendingMergeReviews"] and not client.send()
+    assert all(row["status"] == "active" for row in client.rows().values())
+
+
+@pytest.mark.parametrize("short,long", [
+    ("The amount is 5", "The amount is 50."),
+    ("Mara helps Jonas.", "Yesterday, nobody said Mara helps Jonas."),
+    ("The building is active", "The building is active only until noon."),
+])
+def test_fragments_and_qualifiers_are_not_standalone_facts(client, short, long):
+    from unittest.mock import Mock
+    client.create(short)
+    client.create(long)
+    client.domain.config["merging"] = {"enabled": True}
+    backend = Mock()
+    backend.available.return_value = True
+    backend.complete_json.return_value = {"merge": True, "reason": "unsafe substring", "mergedText": long}
+    client.domain.set_llm_backend(backend)
+    result = client.domain.run_consolidation(client.database.open_table("memories"),
+                                             acl_bindings=client.binding.as_dict())
+    assert not result["pendingMergeReviews"] and not client.send()
+    backend.complete_json.assert_not_called()
+
+
+def test_legacy_unclassified_sources_require_equally_unclassified_owner_review(client):
+    from unittest.mock import Mock
+    first, second = client.create(metadata={"sensitivity": ""}), client.create(metadata={"sensitivity": ""})
+    judged = client.create()
+    assert client.stage([[first, judged]]) == 0
+    assert client.stage([[first, second]]) == 1
+    card, = client.send()
+    assert "unclassified" in card["text"]
+    client.click(button(card))
+    assert client.rows()[judged]["status"] == "active"
+    assert sorted(client.rows()[k]["status"] for k in (first, second)) == ["active", "archived"]
+
+    client.create("Extra words.", metadata={"sensitivity": ""})
+    client.create("Extra words. Plus another statement.", metadata={"sensitivity": ""})
+    backend = Mock()
+    client.domain.set_llm_backend(backend)
+    client.domain.run_consolidation(client.database.open_table("memories"), acl_bindings=client.binding.as_dict())
+    backend.complete_json.assert_not_called()

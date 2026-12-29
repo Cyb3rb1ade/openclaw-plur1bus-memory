@@ -15,6 +15,7 @@ import sqlite3
 import stat
 import uuid
 
+from . import file_lock
 from .namespaces import ScopeBinding
 from .restore_guard import assert_restore_idle
 from .runtime_lease import acquire_runtime_lease
@@ -146,6 +147,9 @@ class MediaStore:
             counts["canRollback"] = counts["hasPrevious"] and not db.execute(
                 "SELECT 1 FROM live WHERE previous IS NULL LIMIT 1"
             ).fetchone()
+            pending = self._pending(db)
+            if pending and not self._changed(db):
+                counts["rebuild"] = self._progress(db, pending)
             return counts
 
     def recent(self, now, limit):
@@ -207,6 +211,8 @@ class MediaStore:
                        f"FROM live WHERE {where}", (remove_at, value))
             deleted = db.execute(f"DELETE FROM live WHERE {where}", (value,)).rowcount
             if deleted:
+                if self._has_plan(db):
+                    db.execute("DELETE FROM rebuild_vectors WHERE id NOT IN (SELECT id FROM live)")
                 _append_destructive_op_log(db, now, "delete" if row_id else "purge", deleted, row_id)
             return {"deleted": deleted, "expiredArchives": expired}
 
@@ -232,59 +238,147 @@ class MediaStore:
             raise ValidationError("Damaged media blob")
         return row["data"]
 
-    def reembed(self, now, embed):
-        """Compute off-lock and atomically switch the surviving, unchanged rows."""
-        # Pin the root against offline restores for the whole operation. SQLite's
-        # private temporary database spills vectors to disk and is removed on close.
-        with closing(acquire_runtime_lease(self.root)), closing(sqlite3.connect("", isolation_level=None)) as stage:
-            stage.row_factory = sqlite3.Row
-            stage.execute("PRAGMA cache_size=-2048")
-            stage.execute("CREATE TABLE plan (id TEXT PRIMARY KEY, modality TEXT, digest TEXT, vector BLOB)")
-            with self._transaction() as db:
-                if db is None:
-                    return {"reembedded": 0}
-                generation = self._generation(db)
-                if generation[1] is not None:
-                    raise ValidationError("Rollback or discard the previous media generation first")
-                if db.execute(f"SELECT 1 FROM live WHERE {_EXPIRED} LIMIT 1", (now,)).fetchone():
-                    raise ValidationError("Purge expired media before reembedding")
-                with stage:
-                    stage.execute("BEGIN")
-                    stage.executemany("INSERT INTO plan(id, modality, digest) VALUES (?,?,?)",
-                                      db.execute("SELECT id, modality, digest FROM live ORDER BY rowid"))
+    @staticmethod
+    def _has_plan(db):
+        return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='rebuild_plan'").fetchone()
 
-            # Finish both SELECTs before calling the model. No live or temporary
-            # database transaction spans inference, even when the model stalls.
-            cursor = 0
-            while True:
-                item = stage.execute("SELECT rowid, * FROM plan WHERE rowid > ? ORDER BY rowid LIMIT 1",
-                                     (cursor,)).fetchone()
-                if item is None:
-                    break
-                cursor = item["rowid"]
-                with self._transaction() as db:
-                    data = self._source_data(db, item)
-                if data is not None:
-                    vector = embed(item["modality"], data)
-                    stage.execute("UPDATE plan SET vector=? WHERE rowid=?", (vector, cursor))
-                    del data
+    def _pending(self, db):
+        if not self._has_plan(db):
+            return None
+        row = db.execute("SELECT token,source,target,epoch FROM rebuild_plan WHERE singleton=1").fetchone()
+        if (not row or row["target"] != self.identity
+                or (row["source"], None, row["epoch"]) != self._generation(db)):
+            return None
+        return row["token"]
 
+    @staticmethod
+    def _progress(db, token):
+        total, done = db.execute("SELECT COUNT(*), COUNT(vector) FROM rebuild_vectors").fetchone()
+        return {"progress": {"done": done, "total": total}, "resume": token}
+
+    @staticmethod
+    def _changed(db):
+        return db.execute(
+            "SELECT 1 FROM live LEFT JOIN rebuild_vectors AS v ON v.id=live.id"
+            " WHERE v.id IS NULL OR live.modality!=v.modality OR live.digest!=v.digest LIMIT 1"
+        ).fetchone()
+
+    def _prepare_rebuild(self, db, now, resume):
+        """Pin the approved inventory. Subsequent deletes are allowed, additions require review."""
+        source, previous, epoch = self._generation(db)
+        if previous is not None:
+            raise ValidationError("Rollback or discard the previous media generation first")
+        if db.execute(f"SELECT 1 FROM live WHERE {_EXPIRED} LIMIT 1", (now,)).fetchone():
+            raise ValidationError("Purge expired media before reembedding")
+        pending = self._pending(db)
+        if resume and pending != resume:
+            raise ValidationError("Media rebuild changed. Review the current generation.")
+        if pending and not self._changed(db):
+            return pending
+        if resume:
+            raise ValidationError("Media inventory changed during reembedding")
+        db.execute("CREATE TABLE IF NOT EXISTS rebuild_plan (singleton INTEGER PRIMARY KEY CHECK(singleton=1),"
+                   "token TEXT NOT NULL,source TEXT NOT NULL,target TEXT NOT NULL,epoch INTEGER)")
+        db.execute("CREATE TABLE IF NOT EXISTS rebuild_vectors (id TEXT PRIMARY KEY,modality TEXT NOT NULL,"
+                   "digest TEXT NOT NULL,vector BLOB,checksum TEXT)")
+        db.execute("CREATE INDEX IF NOT EXISTS rebuild_remaining ON rebuild_vectors(vector IS NULL) WHERE vector IS NULL")
+        if db.execute("DELETE FROM rebuild_plan").rowcount:
+            _append_destructive_op_log(db, now, "rebuild.restart", 1)
+        db.execute("DELETE FROM rebuild_vectors")
+        token = uuid.uuid4().hex
+        db.execute("INSERT INTO rebuild_plan VALUES(1,?,?,?,?)", (token, source, self.identity, epoch))
+        db.execute("INSERT INTO rebuild_vectors(id,modality,digest) SELECT id,modality,digest FROM live ORDER BY rowid")
+        return token
+
+    def _vector_checksum(self, token, item, vector):
+        binding = "\0".join([self.scope, token, self.identity, item["id"], item["modality"], item["digest"]])
+        return hashlib.sha256(binding.encode("utf-8") + b"\0" + vector).hexdigest()
+
+    @contextmanager
+    def _rebuild_lease(self):
+        """Serialize expensive conversion steps even across Desktop and web processes."""
+        path = self._path(False)
+        if not path.is_file():
+            yield
+            return
+        descriptor = file_lock.open_lock(_safe_path(path.parent, "rebuild.lock"))
+        try:
+            try:
+                file_lock.flock(descriptor, file_lock.LOCK_EX | file_lock.LOCK_NB)
+            except BlockingIOError:
+                raise ValidationError("Media rebuild already in progress") from None
+            yield
+        finally:
+            os.close(descriptor)
+
+    def cancel_rebuild(self, now, token):
+        """Drop only the reviewed incomplete target, never active or previous vectors."""
+        with closing(acquire_runtime_lease(self.root)), self._rebuild_lease(), self._transaction(write=True) as db:
+            if db is None or not token or self._pending(db) != token:
+                raise ValidationError("Media rebuild changed. Review the current generation.")
+            done = db.execute("SELECT COUNT(vector) FROM rebuild_vectors").fetchone()[0]
+            db.execute("DELETE FROM rebuild_vectors")
+            db.execute("DELETE FROM rebuild_plan")
+            _append_destructive_op_log(db, now, "rebuild.cancel", done)
+            return {"cancelled": done}
+
+    def reembed(self, now, embed, *, step=False, resume=None):
+        """Checkpoint one item per transaction. Only the final verified switch alters live vectors."""
+        with closing(acquire_runtime_lease(self.root)), self._rebuild_lease():
             with self._transaction(write=True) as db:
-                if db is None or self._generation(db) != generation:
-                    raise ValidationError("Media generation changed during reembedding")
-                count = 0
-                for item in stage.execute("SELECT * FROM plan WHERE vector IS NOT NULL"):
-                    if self._source_data(db, item) is None:
+                if db is None:
+                    if resume:
+                        raise ValidationError("Media database changed during reembedding")
+                    return {"reembedded": 0}
+                token = self._prepare_rebuild(db, now, resume)
+            while True:
+                with self._transaction() as db:
+                    if db is None or self._pending(db) != token:
+                        raise ValidationError("Media generation changed during reembedding")
+                    item = db.execute("SELECT id,modality,digest FROM rebuild_vectors WHERE vector IS NULL "
+                                      "ORDER BY rowid LIMIT 1").fetchone()
+                    data = self._source_data(db, item) if item is not None else None
+                # No transaction spans inference. On failure all prior verified work survives.
+                if item is not None:
+                    vector = embed(item["modality"], data) if data is not None else None
+                    del data
+                with self._transaction(write=True) as db:
+                    if db is None or self._pending(db) != token:
+                        raise ValidationError("Media generation changed during reembedding")
+                    if item is not None:
+                        if self._source_data(db, item) is None:
+                            db.execute("DELETE FROM rebuild_vectors WHERE id=?", (item["id"],))
+                        elif vector is None:
+                            raise ValidationError("Media inventory changed during reembedding")
+                        else:
+                            db.execute("UPDATE rebuild_vectors SET vector=?,checksum=? WHERE id=? AND vector IS NULL",
+                                       (vector, self._vector_checksum(token, item, vector), item["id"]))
+                    remaining = db.execute("SELECT 1 FROM rebuild_vectors WHERE vector IS NULL LIMIT 1").fetchone()
+                    if remaining:
+                        if step:
+                            return self._progress(db, token)
                         continue
-                    db.execute("UPDATE live SET previous=vector, vector=? WHERE id=?", (item["vector"], item["id"]))
-                    count += 1
-                # Every updated ID was unique in the plan. Any extra live ID,
-                # even a re-upload of the same bytes, requires a fresh run.
-                if db.execute("SELECT COUNT(*) FROM live").fetchone()[0] != count:
-                    raise ValidationError("Media inventory changed during reembedding")
-                db.execute("UPDATE room SET previous=active, active=?", (self.identity,))
-                _append_destructive_op_log(db, now, "reembed", count)
-                return {"reembedded": count}
+                    if self._changed(db):
+                        raise ValidationError("Media inventory changed during reembedding")
+                    damaged = []
+                    for candidate in db.execute("SELECT * FROM rebuild_vectors"):
+                        if self._source_data(db, candidate) is None:
+                            continue
+                        blob = candidate["vector"]
+                        if not isinstance(blob, bytes) or candidate["checksum"] != self._vector_checksum(token, candidate, blob):
+                            damaged.append((candidate["id"],))
+                    if not damaged:
+                        count = db.execute("UPDATE live SET previous=vector, vector=("
+                                           "SELECT vector FROM rebuild_vectors WHERE id=live.id)").rowcount
+                        db.execute("UPDATE room SET previous=active, active=?", (self.identity,))
+                        db.execute("DELETE FROM rebuild_vectors")
+                        db.execute("DELETE FROM rebuild_plan")
+                        _append_destructive_op_log(db, now, "reembed", count)
+                        return {"reembedded": count}
+                    db.executemany("UPDATE rebuild_vectors SET vector=NULL,checksum=NULL WHERE id=?", damaged)
+                    _append_destructive_op_log(db, now, "rebuild.invalid", len(damaged))
+                # Commit the invalidation before asking the operator to resume.
+                raise ValidationError("Damaged media checkpoint. Resume to recompute it.")
 
     def retire_generation(self, now, *, rollback):
         """Drop one generation. Refuse a rollback that would silently lose newer uploads."""

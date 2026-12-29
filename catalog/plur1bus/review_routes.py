@@ -93,6 +93,8 @@ class _Route:
     owner: Any
     expires: float
     answer: tuple | None = None
+    reply_id: str = ""
+    admitted_at: float | None = None
     command: bytes | None = None
     text_digest: bytes | None = None
     delivered: bool = False
@@ -100,10 +102,13 @@ class _Route:
     minted: set = field(default_factory=set)
 
     def live(self):
+        return monotonic() < self.expires and self.attached()
+
+    def attached(self):
         from .review_messenger import account_for
         owner = self.owner()
         gateway, adapter = self.gateway(), self.adapter()
-        return bool(owner and not owner.closed and monotonic() < self.expires and not self.loop.is_closed()
+        return bool(owner and not owner.closed and not self.loop.is_closed()
                     and gateway and adapter and gateway._adapter_for_source(self.source) is adapter
                     and (str(getattr(getattr(adapter, "_bot", None), "id", "")) == self.identity.account
                          if self.identity.platform == "telegram" else
@@ -194,8 +199,8 @@ class ReviewRoutes:
                 route.answer = inbound_answer(event, route)
                 if route.answer:
                     route.text_digest = hashlib.sha256(event.text.encode()).digest()
-                if route.command:
-                    _COMMAND.set(route)
+            if identity.platform == "telegram" or route.command:
+                _COMMAND.set(route)
             with _LOCK:
                 _insert(self._pending, route)
             return route.identity
@@ -214,7 +219,8 @@ class ReviewRoutes:
         with _LOCK:
             if self.closed:
                 return None
-            route.expires = monotonic() + 600
+            route.admitted_at = monotonic()
+            route.expires = route.admitted_at + 600
             _insert(self._routes, route)
             _ACTIVE[key] = route
         if route.identity.platform == "telegram":
@@ -254,6 +260,42 @@ class ReviewRoutes:
         elif self._controls:
             from .review_messenger import schedule_question
             schedule_question(self, route, review_id)
+
+    def telegram_candidate(self, gateway, source):
+        """Pair the existing opt-in delivery timer with this exact ingress, never an older turn."""
+        route = _COMMAND.get()
+        if (route and route.owner() is self and route.identity.platform == "telegram"
+                and route.gateway() is gateway and str(getattr(source, "message_id", "")) == route.key[2]
+                and route.live()):
+            return route
+
+    def background_authorized(self, route):
+        """An admitted destination may receive notices within the timer's original 24-hour lease.
+
+        This separate capability never extends the 10-minute model or command context.
+        """
+        with _LOCK:
+            return bool(route.admitted_at is not None and self._routes.get(route.key) is route
+                        and monotonic() - route.admitted_at < 86_400 and route.attached())
+
+    def morning_ready(self, runtime, identity, route=None):
+        """Hand off the new offer only on the authenticated command's own live adapter."""
+        if route is None:
+            route = _COMMAND.get()
+            _COMMAND.set(None)
+        if (not route or route.owner() is not self or not route.live() or not self._controls
+                or self._controls._review_scope(runtime, route.identity) != identity):
+            return
+
+        def send():
+            if not route.live() or self.closed:
+                return
+            if route.identity.platform == "telegram":
+                self._wake(route.gateway(), route.source, route.identity, "morning")
+            elif route.identity.platform == "discord":
+                from .review_messenger import schedule_question
+                schedule_question(self, route, "morning")
+        route.loop.call_soon_threadsafe(send)
 
     def command(self, runtime, identity, command, arguments):
         from .review_messenger import answer_command

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .agent_options import option_row
+
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
@@ -12,9 +14,10 @@ from .critical import can_use_for_automation
 from .critical_review import is_suppressed_type
 from .knowledge import knowledge_path, prepare_knowledge_edit, read_knowledge
 from .knowledge_budget import resolve_knowledge_budget, resolve_knowledge_fallbacks
+from .merge_policy import blocked_for_merge, duplicate_key, merge_author, metadata_consistent
 from .namespaces import scope_where_clause
 from .review_store import MAX_MERGES, Unavailable, digest, now_ms, open_reviews
-from .sensitivity import classify_sensitivity
+from .sensitivity import evidence_sensitivity
 from .tombstone import archive_card_atomically, archive_path_for
 from .valid_time import is_entry_live
 from .validation import safe_memory_id, safe_type
@@ -106,7 +109,7 @@ def reviewer(runtime, identity, verified_owner=False, *, verified_inbound=False,
         _require(account and account != "*" and re.fullmatch(r"[a-zA-Z0-9_.+@-]{1,128}", user))
         owners = config.get("recall", {}).get("contextWeighting", {}).get("owners", {})
         _require(isinstance(owners, dict))
-        mapping = owners.get(runtime.agent_id)
+        mapping = option_row(owners, runtime.agent_id)
         _require(isinstance(mapping, list) and f"{platform}:{user}" in mapping)
         if platform == "webchat":
             _require(user == chat and is_admin is True)
@@ -183,6 +186,8 @@ class Source:
     address: tuple[str, ...]
     sensitivity: str
     revision: str
+    merge_eligible: bool
+    classified: bool
 
     def visible_to(self, who):
         _require(all(not value or value == target for value, target in zip(self.address, who.address)))
@@ -197,16 +202,18 @@ def _source(domain, selector, row, metadata):
     _require(metadata.get("status", "active") == "active")
     hidden = (domain.config.get("criticalPush") or {}).get("hideTypes")
     _require(not is_suppressed_type(safe_type(row["type"]), hidden))
-    levels = [classify_sensitivity(text)]
     for record in (row, metadata):
         _require(can_use_for_automation(record) and is_entry_live(record, now_ms()))
         _require(record.get("epistemicStatus") not in {"disputed", "conflict", "invalidated"})
         _require(not record.get("neverForget") and record.get("memoryClass") != "core")
         _require(not record.get("hidden") and record.get("visibility") in (None, "", "private", "agent-private"))
-        if record.get("sensitivity"):
-            _require(record["sensitivity"] in _LEVELS)
-            levels.append(record["sensitivity"])
-    sensitivity = max(levels, key=_LEVELS.index)
+    # Legacy rows can have an explicitly empty label. They remain inspectable
+    # as unclassified originals. Never upgrade that value to a stored verdict.
+    evidence = metadata if metadata.get("sensitivity") != "" else {
+        key: value for key, value in metadata.items() if key != "sensitivity"
+    }
+    sensitivity = evidence_sensitivity(row, evidence)
+    _require(sensitivity in _LEVELS)
     canonical = {key: value for key, value in row.items() if key != "vector"}
     # A first write to a legacy table adds these neutral columns. Bind all
     # non-default values, but never invalidate a preview solely by that migration.
@@ -218,7 +225,8 @@ def _source(domain, selector, row, metadata):
     )}
     address = _address(row, metadata, selector)
     revision = digest([domain._knowledge_writer_identity, canonical, access, address, sensitivity])
-    return Source(row, address, sensitivity, revision)
+    eligible = metadata_consistent(row, metadata) and not blocked_for_merge(domain, selector, text)
+    return Source(row, address, sensitivity, revision, eligible, bool(metadata.get("sensitivity")))
 
 
 def _sources(domain, selector, ids):
@@ -246,19 +254,18 @@ def _sources(domain, selector, ids):
 
 
 def _merge_key(source):
-    provenance = ("type", "sourceRole", "sessionId", "validFrom", "validUntil", "expiresAt",
-                  "epistemicStatus", "confirmed", "chunkGroupId", "visibility", "origin", "sourceMessageId",
-                  "speakerId", "sourceTurnId", "epistemicStatusActor", "epistemicStatusReason",
-                  "previousEpistemicStatus", "epistemicStatusUpdatedAt")
-    return (source.address, " ".join(source.row["content"].split()),
-            *(source.row.get(field) for field in provenance))
+    key = duplicate_key(source.row, review=True) if source.merge_eligible else None
+    # Two unjudged originals can be compared by their private owner. Do
+    # not let either one disappear behind a less protected, judged card.
+    return (source.address, source.classified, key) if key else None
 
 
 def _merge_draft(domain, a, b, merged=None):
     _require(a and b and a.row["id"] != b.row["id"])
     extra = {}
     if merged is None:
-        _require(_merge_key(a) == _merge_key(b))
+        key = _merge_key(a)
+        _require(key and key == _merge_key(b))
         _require(_LEVELS.index(a.sensitivity) <= _LEVELS.index(b.sensitivity))
     else:
         from .review_compaction import validate_text
@@ -267,7 +274,7 @@ def _merge_draft(domain, a, b, merged=None):
             "binding": [digest(v) if v else "" for v in a.address]}
 
 
-def stage_consolidation_reviews(domain, table, selector, duplicates) -> int:
+def stage_consolidation_reviews(domain, table, selector, duplicates, *, verified_groups=None) -> int:
     """Stage native exact duplicates for human review. No model calls or source writes."""
     if not duplicates or table is None or selector.scope_type not in _PRIVATE_SCOPES or not selector.binding:
         return 0
@@ -300,9 +307,14 @@ def stage_consolidation_reviews(domain, table, selector, duplicates) -> int:
             buckets = {}
             for key in group:
                 source = sources.get(key)
-                if source:
-                    buckets.setdefault(_merge_key(source), []).append(source)
+                identity = _merge_key(source) if source else None
+                if identity:
+                    buckets.setdefault(identity, []).append(source)
             for duplicates in buckets.values():
+                if len(duplicates) < 2:
+                    continue
+                if verified_groups is not None:
+                    verified_groups.append([item.row["id"] for item in duplicates])
                 # Never downgrade a sensitivity verdict. Prefer the newest equally sensitive card.
                 keep = max(duplicates, key=lambda item: (_LEVELS.index(item.sensitivity),
                                                         str(item.row.get("createdAt")), item.row["id"]))
@@ -317,6 +329,8 @@ def stage_consolidation_reviews(domain, table, selector, duplicates) -> int:
 def _archive_duplicate(who, a, b):
     """Archiving a duplicate must not tombstone a fingerprint shared with the surviving card."""
     runtime = who.runtime
+    _require(_merge_key(a) and _merge_key(a) == _merge_key(b))
+    _require(_LEVELS.index(a.sensitivity) <= _LEVELS.index(b.sensitivity))
     key = safe_memory_id(a.row["id"])
     path = archive_path_for(runtime.data_dir, runtime.agent_id, who.scope, key)
     archive_card_atomically(path, a.row)
@@ -474,7 +488,15 @@ def prepare_review(who, row):
         source.visible_to(who)
         origin = ("Privatchat" if who.german else "private chat") if all(source.address[:3]) else (
             "ohne Chatbindung" if who.german else "no chat binding")
-        cards.append((f"{key} · {origin} · {source.sensitivity}", source.row["content"]))
+        label = f"{key} · {origin} · {source.sensitivity}"
+        if kind == "merge":
+            role = merge_author(source.row)
+            _require(role in ("user", "assistant"))
+            author = (("Nutzer" if who.german else "User") if role == "user"
+                      else ("Agent" if who.german else "Assistant"))
+            level = source.sensitivity if source.classified else ("nicht eingestuft" if who.german else "unclassified")
+            label = f"{key} · {author} · {origin} · {source.row['type']} · {level}"
+        cards.append((label, source.row["content"]))
     _require([sources[key].revision for key in ids] == draft["sources"])
     if kind == "memory_forget":
         _require(len(ids) == 1)

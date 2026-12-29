@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-from .valid_time import normalize_timestamp
+from .valid_time import is_entry_live, normalize_timestamp
+from .memory_kind import memory_card, wiki_entry
 from typing import Any
 
 from .critical_review import keyword_eligible
@@ -44,6 +46,17 @@ def is_pending_critical_review(row: Mapping[str, Any]) -> bool:
     return str(row.get("type") or "") in CRITICAL_TYPES and not is_confirmed(row.get("confirmed"))
 
 
+def reviewable_memory(row: Mapping[str, Any], now: int, *, automatic: bool = False) -> bool:
+    """Require a live, undecided memory. A disputed claim is for human inspection only."""
+    return (memory_card(row)
+            and row.get("status", "active") == "active"
+            and not is_confirmed(row.get("confirmed"))
+            and not row.get("hardDeleted") and not is_dream_card(row)
+            and is_entry_live(row, now)
+            and str(row.get("epistemicStatus") or "").strip().lower() not in
+            ({"invalidated", "disputed"} if automatic else {"invalidated"}))
+
+
 def is_withheld_from_recall(row: Mapping[str, Any] | None) -> bool:
     """Apply hard exclusions before ranking, adding derived evidence or rendering."""
     if not isinstance(row, Mapping):
@@ -56,7 +69,7 @@ def is_withheld_from_recall(row: Mapping[str, Any] | None) -> bool:
 
 def can_use_for_automation(row: Mapping[str, Any]) -> bool:
     """Keep disputed evidence inspectable but out of merges, summaries and promotions."""
-    return (not is_withheld_from_recall(row)
+    return (not is_withheld_from_recall(row) and not wiki_entry(row)
             and str(row.get("status") or row.get("plur1bus_status") or "").strip().lower() != "conflict"
             and str(row.get("epistemicStatus") or "").strip().lower() != "disputed")
 
@@ -200,8 +213,9 @@ def _chunk_source(record: Mapping[str, Any]) -> tuple:
     return tuple(str(record.get(key) or "") for key in (
         "sourceTurnId", "sourceMessageId", "sourceRole", "sourceMessageRole", "agentId",
         "scopeKey", "scopeType", "scope", "workspaceIdentity", "workspaceId", "workspaceKey",
-        "ownerUser", "ownerUserId", "ownerPlatform", "chatScope", "storedBy",
-    ))
+        "ownerUser", "ownerUserId", "ownerPlatform", "chatScope", "storedBy", "account",
+        "sessionId", "ownerKey", "speakerId", "groupSpeakerId", "speakerKey", "groupSpeakerKey",
+    )) + (json.dumps(record.get("aclBindings"), sort_keys=True, default=str),)
 
 
 def covered_chunks(records: list[dict[str, Any]]) -> dict[str, str]:
@@ -328,10 +342,25 @@ def push_options(config):
     }
 
 
-def push_count(entries, now, zone, *, delivered=False):
-    """Count each card once; route metadata and delivery transitions repeat IDs."""
+def push_count(entries, now, zone, *, delivered=False, pending_ids=None):
+    """Count actual sends and unresolved attempts once, plus unused open proposals."""
     day = local_day_key(now, zone)
-    key = "notifiedAt" if delivered else "createdAt"
-    return len({entry["id"] for entry in entries if entry.get("id")
-                and entry.get("status") == "pending_review" and (delivered or not entry.get("notifiedAt"))
-                and local_day_key(entry.get(key), zone) == day})
+    latest = {}
+    spent = set()
+    for entry in entries:
+        key = str(entry.get("id") or "").lower()
+        if not key:
+            continue
+        latest[key] = entry
+        if entry.get("notifiedAt") and local_day_key(entry.get("attemptedAt") or entry["notifiedAt"], zone) == day:
+            spent.add(key)
+    for key, entry in latest.items():
+        if entry.get("status") != "pending_review":
+            continue
+        if entry.get("deliveryState") in ("sending", "unknown"):
+            if local_day_key(entry.get("attemptedAt"), zone) == day:
+                spent.add(key)
+        elif (not delivered and not entry.get("notifiedAt") and (pending_ids is None or key in pending_ids)
+              and local_day_key(entry.get("createdAt"), zone) == day):
+            spent.add(key)
+    return len(spent)

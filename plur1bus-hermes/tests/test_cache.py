@@ -25,7 +25,8 @@ class EmbeddingCacheTests(unittest.TestCase):
             cache.close()
 
             reopened = EmbeddingCache(config, root)
-            self.assertEqual(reopened.get("same   text"), [1.0, 0.0, 0.0, 0.0])
+            self.assertIsNone(reopened.get("same   text"))
+            self.assertEqual(reopened.get("same text"), [1.0, 0.0, 0.0, 0.0])
             reopened.close()
 
             rotated = EmbeddingCache({**config, "model": "embed-b"}, root)

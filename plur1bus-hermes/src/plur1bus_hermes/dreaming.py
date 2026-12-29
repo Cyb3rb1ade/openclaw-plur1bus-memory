@@ -9,8 +9,9 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .cognition import contradiction_score
-from .critical import can_use_for_automation
+from .critical import can_use_for_automation, is_dream_card
 from .evidence_scope import consistent_owner
+from .dream_records import safe_text
 from .namespaces import (
     ScopeBinding,
     binding_from_scope,
@@ -138,8 +139,9 @@ def build_rem_dream(
         }
         for row in rows
         if _row_matches(row, agent_id, resolved_key, scope_type)
-        if consistent_owner(row, normalized_acl) and can_use_for_automation(row)
-        if str(row.get("content") or "").strip()
+        if consistent_owner(row, normalized_acl) and can_use_for_automation(row) and not is_dream_card(row)
+        if row.get("id") not in (None, "", "__schema__") and row.get("status") in (None, "", "active")
+        if safe_text(row.get("content"), row.get("sensitivity"))
     ]
     associations = []
     for index, first in enumerate(memories):

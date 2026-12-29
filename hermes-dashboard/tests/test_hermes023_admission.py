@@ -38,7 +38,10 @@ def test_status_and_retrieval_use_profile_credentials_with_a_separate_store(tmp_
     try:
         status = read_operator_status(runtime)
         assert status["embedding"]["credentials"] == "default_environment_configured"
-        assert status["reranker"]["credentials"] == "environment_configured"
+        assert status["reranker"]["credentials"] == "default_environment_configured"
+        runtime.config["reranker"]["apiKeyEnv"] = "PLUR1BUS_RERANKER_API_KEY"
+        assert read_operator_status(runtime)["reranker"]["credentials"] == "environment_configured"
+        del runtime.config["reranker"]["apiKeyEnv"]
         assert "beta-embed" not in repr(status) and "beta-rerank" not in repr(status)
         with patch("plur1bus_hermes.runtime._open_retrieval", side_effect=[
             BytesIO(b'{"data":[{"embedding":[0.2,0.1]}]}'),

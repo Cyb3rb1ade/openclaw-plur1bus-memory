@@ -19,7 +19,11 @@ def sample(tmp_path):
     data, config, bundle = root / "data", root / "profile.json", root / "snapshot"
     data.mkdir()
     (data / "_tombstones").mkdir()
-    (data / "_tombstones/main.jsonl").write_text('{"deleted":"preserve me"}\n')
+    from plur1bus_hermes.tombstone import build_tombstone
+    deleted = build_tombstone(agent_id="main", card={
+        "id": "bbe13923-ffb0-4691-8a05-a826bb1a1efa", "content": "preserve me",
+    })
+    (data / "_tombstones/main.jsonl").write_text(json.dumps(deleted) + "\n")
     (data / "empty-directory").mkdir()
     (data / "poetry.lock").write_text("not a runtime lock, preserve this")
     (data / "state").mkdir()

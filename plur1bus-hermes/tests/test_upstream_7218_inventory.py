@@ -7,20 +7,19 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
 UPSTREAM_BASE = "5a427be86ecab36a9f725974f980f01fa85e3312"  # v7.20.2
-PREVIOUS_UPSTREAM = "5c1d37e3a2bfe24fca464828929aa38e44c49ef6"  # v7.29.0
+PREVIOUS_UPSTREAM = "b892946fde292af99568eb754d06526d80d9b352"  # v7.29.2
 # Retain the merged upstream commit also in source checkouts without release tags.
-UPSTREAM_HEAD = "b892946fde292af99568eb754d06526d80d9b352"
+UPSTREAM_HEAD = "d3b94250389c58a744c1f7700a402b3d23f8b337"
 SOURCE_PATHS = ("index.js", "adapter/openclaw", "engine", "lib", "scripts", "tests", "test", ".openclaw", "dist/control-ui")
 # Hermes pack exclusions, portable validation fixtures, version assertions,
 # and normalized trailing blanks.
 REVIEWED_JS_BLOBS = {
-    "lib/local-inference/runtime.js": "7c26df7f66893673cdc8b3c278f711869f7f13b1",
-    "scripts/lib/deploy-integrity.mjs": "95fbd3ca5b7827f16eb03df5984503ed10d30299",
-    "tests/db-adapter-timeouts.test.js": "019aa6650d7b272a13d3acdcdde53e2a34532f7b",
-    "tests/dev-openclaw-pin.test.js": "8bb26608be53ad15c8e85034b854334db721c5e4",
-    "tests/release-750-compat.test.js": "6c963a79bc3a88e25c9a6ceccfb8ca942460b5e1",
+    "lib/local-inference/runtime.js": "b1d1d066f1f301e881ac34856b60ae715829ac86",
+    "scripts/lib/deploy-integrity.mjs": "f756e850f1b0dffe3781120c646c55d20ea403cc",
+    "tests/dev-openclaw-pin.test.js": "7c7b01b6e47833f0701d356db170cfbfeecabb0b",
+    "tests/release-750-compat.test.js": "aada70b86a8196aca9e28aef4347ae2a06aa1b46",
     "scripts/lib/host-run-keys.mjs": "8a80a5f8dcf3c219d10ad9581a9d1e7393d07209",
-    "scripts/lib/memory-backfill.mjs": "98f7162b8a6355c96db3ff41179e3c4ea4c9a2b5",
+    "scripts/lib/memory-backfill.mjs": "0958245dadb601b894645c13464ab04bd4e6191a",
 }
 
 
@@ -70,13 +69,13 @@ def assert_active_upstream_file(path):
 
 
 def test_current_upstream_release_is_retained_at_exact_pin():
-    assert git("rev-parse", "v7.29.0^{}").strip() == PREVIOUS_UPSTREAM
+    assert git("rev-parse", "v7.29.2^{}").strip() == PREVIOUS_UPSTREAM
     assert git("rev-parse", UPSTREAM_HEAD + "^{commit}").strip() == UPSTREAM_HEAD
-    if git("tag", "--list", "v7.29.2").strip():
-        assert git("rev-parse", "v7.29.2^{}").strip() == UPSTREAM_HEAD
+    if git("tag", "--list", "v7.29.7").strip():
+        assert git("rev-parse", "v7.29.7^{}").strip() == UPSTREAM_HEAD
     inventory = git("log", "--reverse", "--topo-order", "--format=%H%x09%P%x09%f",
                     f"{PREVIOUS_UPSTREAM}..{UPSTREAM_HEAD}")
-    assert (ROOT / "docs/audits/hermes-7.29.2-upstream-commits.tsv").read_text().splitlines() == inventory.splitlines()
+    assert (ROOT / "docs/audits/hermes-7.29.7-upstream-commits.tsv").read_text().splitlines() == inventory.splitlines()
     for target in (UPSTREAM_BASE, PREVIOUS_UPSTREAM, UPSTREAM_HEAD):
         subprocess.run(["git", "merge-base", "--is-ancestor", target, "HEAD"], cwd=ROOT, check=True)
     assert upstream_delta()

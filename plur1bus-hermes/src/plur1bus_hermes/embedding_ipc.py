@@ -343,15 +343,33 @@ class EngineIpcEmbedding:
             raise EngineIpcError("scoped_embedding_closed")
         if not texts:
             return []
-        for start in range(0, len(texts), _MAX_TEXTS):
-            _texts(texts[start:start + _MAX_TEXTS])
-        # The v1 batch operation always embeds passages. Queries are separate
-        # calls, with the same overall request deadline even for a whole batch.
+        # Validate every item before the first request, including JSON escaping
+        # and UTF-16 units used by the Node peer. Never split a single input.
         deadline = time.monotonic() + self._timeout
-        size = 1 if purpose == "query" else _MAX_TEXTS
+        if not isinstance(texts, list):
+            raise EngineIpcError("scoped_embedding_invalid_frame")
+        envelope = {"token": "0" * 64, **self._identity.wire(),
+                    "request": {"operation": "passage", "texts": [], "persist": False}}
+        overhead = len(json.dumps(envelope, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) + 1
+        # Float strings occupy up to 25 bytes including the separator.
+        size = 1 if purpose == "query" else min(_MAX_TEXTS, (_MAX_RESPONSE - 1024) // (26 * self._identity.dimensions + 2))
+        batches, current = [], []
+        units, used = 0, overhead
+        for text in texts:
+            _texts([text])
+            width = len(text.encode("utf-16-le")) // 2
+            length = len(json.dumps(text, ensure_ascii=False).encode("utf-8"))
+            if length + overhead > _MAX_REQUEST:
+                raise EngineIpcError("scoped_embedding_invalid_frame")
+            if len(current) == size or units + width > 120_000 or used + length + bool(current) > _MAX_REQUEST:
+                batches.append(current)
+                current, units, used = [], 0, overhead
+            used += length + bool(current)
+            units += width
+            current.append(text)
+        batches.append(current)
         vectors = []
-        for start in range(0, len(texts), size):
-            selected = texts[start:start + size]
+        for selected in batches:
             operation = "batch" if len(selected) > 1 else purpose
             vectors.extend(self._request(operation, selected, deadline))
         return vectors

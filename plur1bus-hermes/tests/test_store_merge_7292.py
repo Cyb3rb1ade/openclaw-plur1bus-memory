@@ -11,11 +11,11 @@ from plur1bus_hermes.runtime import Plur1busRuntime
 
 @pytest.fixture
 def runtime(tmp_path):
-    config = {"merging": {"enabled": True}, "embedding": {"dimensions": 2}}
+    config = {"merging": {"enabled": True, "policy": "semantic"}, "embedding": {"dimensions": 2}}
     scope = {"platform": "telegram", "user": "42", "chat": "42", "account": "primary"}
     r = Plur1busRuntime(tmp_path, config, "main", scope)
     r._embedding.embed = lambda *_a, **_kw: [.1, .2]
-    r._domain.on_memory = Mock()
+    r._domain.on_memory = Mock(wraps=r._domain.on_memory)
     r._internal_llm.available = lambda: True
     r._internal_llm.complete_json = Mock(return_value={
         "merge": True, "sameTopic": True, "contradiction": False, "reason": "private explanation",

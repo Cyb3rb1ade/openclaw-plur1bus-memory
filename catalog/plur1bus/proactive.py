@@ -17,8 +17,13 @@ from typing import Any
 
 from .critical import can_use_for_automation
 from .evidence_scope import consistent_owner
-from .file_lock import open_existing
+from .file_lock import open_existing, open_lock
+from .generation import _reject_symlink_components
+from .neo_evidence import direct_nudge_eligible, latest_owned_events, matching_claims, permits_prompt, visible_thread
+from .sensitivity import evidence_sensitivity
+from .valid_time import is_entry_live
 from .validation import resolve_inside
+from .writer_lock import writer_lock
 
 
 def _utcnow() -> str:
@@ -44,10 +49,33 @@ def _write_json(path: Path, value: Any) -> None:
     os.replace(temporary, path)
 
 
-def _append_jsonl(path: Path, value: dict[str, Any]) -> None:
+def _append_jsonl(path: Path, value: dict[str, Any], *, root: Path) -> None:
+    _reject_symlink_components(root, path, message="unsafe proactive outbox")
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(value, ensure_ascii=False) + "\n")
+    line = (json.dumps(value, ensure_ascii=False) + "\n").encode()
+    with writer_lock(root), os.fdopen(open_lock(path), "r+b") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise ValueError("invalid proactive outbox")
+        if handle.seek(0, os.SEEK_END):
+            handle.seek(-1, os.SEEK_END)
+            if handle.read(1) != b"\n":
+                line = b"\n" + line
+        handle.seek(0, os.SEEK_END)
+        handle.write(line)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def _proof(record):
+    return hashlib.sha256(json.dumps(record, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _pattern_text(text):
+    return f"Mir fällt ein wiederkehrendes Thema auf: {text[:500]}"
+
+
+def _afterthought_text(text):
+    return f"Mir ist zu „{text[:400]}“ noch etwas eingefallen."
 
 
 def _vector(text: str, dimensions: int = 128) -> list[float]:
@@ -90,9 +118,10 @@ def _nearest_pattern_cluster(vector: list[float], clusters: list[dict], threshol
 class ProactiveEngine:
     """Agent-local persistent governor for nudges, afterthoughts, and reflection."""
 
-    def __init__(self, state_dir: Path, neo_dir: Path, workspace_dir: Path, *, owner=None) -> None:
+    def __init__(self, state_dir: Path, neo_dir: Path, workspace_dir: Path, *, owner=None, data_dir=None) -> None:
         self.owner = dict(owner or {})
         self.state_dir = Path(state_dir)
+        self.data_dir = Path(data_dir) if data_dir is not None else self.state_dir.parent
         self.neo_dir = Path(neo_dir)
         self.workspace_dir = Path(workspace_dir)
 
@@ -103,6 +132,14 @@ class ProactiveEngine:
                                   and consistent_owner(row, self.owner))
 
     def _jsonl(self, path: Path, accept: Callable[[dict[str, Any]], bool] | None = None) -> list[dict[str, Any]]:
+        if path == self.neo_dir / "open-threads.jsonl" and accept is None:
+            # A later invalidation must end the thread even when it carries no
+            # usable text. Apply status and sensitivity only after this fold.
+            events = latest_owned_events(
+                self.neo_dir.parent, (self.neo_dir,), path.name,
+                self._belongs,
+            )
+            return list(events.values())
         if not path.is_file():
             return []
         values = []
@@ -115,7 +152,7 @@ class ProactiveEngine:
                 values.append(value)
         return values
 
-    def _jsonl_tail(self, path: Path, limit: int) -> list[dict[str, Any]]:
+    def _jsonl_tail(self, path: Path, limit: int, *, strict_turns=False) -> list[dict[str, Any]]:
         """Read the last valid objects, not merely the last physical lines.
 
         Read an initial-size prefix backwards in 64 KiB chunks. Decode only
@@ -128,6 +165,7 @@ class ProactiveEngine:
             raise ValueError('invalid journal tail limit')
         if limit == 0:
             return []
+        _reject_symlink_components(self.neo_dir.parent, path, message="unsafe proactive journal")
         checked = resolve_inside(str(self.neo_dir), str(path.relative_to(self.neo_dir)))
         try:
             descriptor = open_existing(checked)
@@ -143,12 +181,18 @@ class ProactiveEngine:
 
             def consume(segment: bytes) -> bool:
                 for line in reversed(segment.decode('utf-8').splitlines()):
+                    if not line.strip():
+                        continue
                     try:
                         value = json.loads(line)
                     except (TypeError, ValueError):
+                        if strict_turns:
+                            raise ValueError("damaged turn evidence")
                         logging.getLogger(__name__).debug('Skipping malformed proactive journal record')
                         continue  # Same malformed-record policy as _jsonl.
-                    if isinstance(value, dict) and self._owned(value):
+                    if strict_turns and not isinstance(value, dict):
+                        raise ValueError("invalid turn event")
+                    if isinstance(value, dict) and (self._belongs(value) if strict_turns else self._owned(value)):
                         values.append(value)
                         if len(values) == limit:
                             return True
@@ -177,17 +221,37 @@ class ProactiveEngine:
             consume(b''.join(reversed(pending)))
         return list(reversed(values))
 
+    def _belongs(self, item):
+        return ((not self.owner or item.get("agentId") == self.owner.get("agentId"))
+                and matching_claims(item, self.owner))
+
+    def _pattern_turns(self):
+        try:
+            candidates = self._jsonl_tail(self.neo_dir / "turn-journal.jsonl", 500, strict_turns=True)
+        except (OSError, ValueError) as error:
+            logging.getLogger(__name__).warning("Pattern evidence unavailable (%s)", type(error).__name__)
+            return []
+        now = int(datetime.now(timezone.utc).timestamp() * 1000)
+        if self.owner:
+            # Native turn IDs are unique. Never let an earlier event survive
+            # an ambiguous second row or a later explicit disqualification.
+            seen, repeated = set(), set()
+            for turn in candidates:
+                key = turn.get("id")
+                if isinstance(key, str):
+                    if key in seen:
+                        repeated.add(key)
+                    seen.add(key)
+            candidates = [item for item in candidates if str(item.get("id")) not in repeated]
+        return [item for item in candidates if direct_nudge_eligible(item, self.owner, now)]
+
     def detect_patterns(
         self,
         *,
         min_cluster_size: int = 3,
         similarity_threshold: float = 0.55,
     ) -> dict[str, Any]:
-        turns = [
-            turn
-            for turn in self._jsonl_tail(self.neo_dir / "turn-journal.jsonl", 500)
-            if turn.get("role") == "user" and str(turn.get("content") or "").strip()
-        ]
+        turns = self._pattern_turns()
         clusters: list[dict[str, Any]] = []
         for turn in turns:
             text = str(turn["content"])
@@ -197,6 +261,7 @@ class ProactiveEngine:
                 clusters.append({
                     "id": "p-" + hashlib.sha256(text.encode("utf-8")).hexdigest()[:12],
                     "turnIds": [str(turn.get("id") or "")],
+                    "_proofs": [_proof(turn)],
                     "examples": [text[:500]],
                     "_vectors": [vector],
                     "_sum": list(vector),
@@ -204,6 +269,7 @@ class ProactiveEngine:
                 })
             else:
                 best["turnIds"].append(str(turn.get("id") or ""))
+                best["_proofs"].append(_proof(turn))
                 best["examples"].append(text[:500])
                 best["_vectors"].append(vector)
                 count = len(best["_vectors"])
@@ -214,6 +280,7 @@ class ProactiveEngine:
                 "id": cluster["id"],
                 "size": len(cluster["turnIds"]),
                 "turnIds": cluster["turnIds"],
+                "sourceProof": _proof(cluster["_proofs"]),
                 "examples": cluster["examples"][-5:],
             }
             for cluster in clusters
@@ -244,17 +311,19 @@ class ProactiveEngine:
         _write_json(path, state)
         return True
 
-    def _enqueue(self, kind: str, topic_id: str, text: str) -> dict[str, Any]:
+    def _enqueue(self, kind: str, topic_id: str, text: str, proof: str, source_ids=None) -> dict[str, Any]:
         message = {
             **({"agentId": self.owner["agentId"], "scopeKey": self.owner["scopeKey"]} if self.owner else {}),
             "id": str(uuid.uuid4()),
             "kind": kind,
             "topicId": topic_id,
+            "sourceProof": proof,
+            **({"sourceIds": source_ids} if source_ids else {}),
             "text": text[:1000],
             "status": "pending",
             "createdAt": _utcnow(),
         }
-        _append_jsonl(self.state_dir / "proactive-outbox.jsonl", message)
+        _append_jsonl(self.state_dir / "proactive-outbox.jsonl", message, root=self.data_dir)
         return message
 
     def proactive_check(self, *, now: datetime | None = None) -> dict[str, Any]:
@@ -269,7 +338,7 @@ class ProactiveEngine:
         message = self._enqueue(
             "pattern-nudge",
             str(pattern["id"]),
-            f"Mir fällt ein wiederkehrendes Thema auf: {example[:500]}",
+            _pattern_text(example), pattern["sourceProof"], pattern["turnIds"],
         )
         return {"skipped": False, "message": message}
 
@@ -280,9 +349,10 @@ class ProactiveEngine:
         # resurrected by an earlier open record in this append-only journal.
         threads = {str(item.get("id")): item for item in
                    self._jsonl(self.neo_dir / "open-threads.jsonl") if item.get("id")}
+        now_ms = int(reference.timestamp() * 1000)
         candidates = []
         for item in threads.values():
-            if item.get("status") not in {"open", "corrected"} or not str(item.get("text") or "").strip():
+            if not visible_thread(item, self.owner, now_ms, include_corrected=True):
                 continue
             timestamp = item.get("createdAt")
             if timestamp is None:
@@ -308,7 +378,7 @@ class ProactiveEngine:
         message = self._enqueue(
             "afterthought",
             topic_id,
-            f"Mir ist zu „{str(thread.get('text') or '')[:400]}“ noch etwas eingefallen.",
+            _afterthought_text(thread["text"]), _proof(thread),
         )
         return {"skipped": False, "message": message}
 
@@ -343,11 +413,38 @@ class ProactiveEngine:
         return report
 
     def pending_messages(self) -> list[dict[str, Any]]:
-        latest: dict[str, dict[str, Any]] = {}
-        for item in self._jsonl(self.state_dir / "proactive-outbox.jsonl"):
-            if item.get("id"):
-                latest[str(item["id"])] = item
-        return [item for item in latest.values() if item.get("status") == "pending"]
+        """Return only exact current offers. A stale queue entry carries no permission."""
+        latest = latest_owned_events(
+            self.data_dir, (self.state_dir,), "proactive-outbox.jsonl", self._belongs,
+        )
+        turns, threads = None, None
+        now = int(datetime.now(timezone.utc).timestamp() * 1000)
+        offers = []
+        for item in latest.values():
+            topic, proof = item.get("topicId"), item.get("sourceProof")
+            if (item.get("status") != "pending" or not isinstance(topic, str) or not proof
+                    or not permits_prompt(item) or not can_use_for_automation(item) or not is_entry_live(item, now)
+                    or evidence_sensitivity(item, {}) not in ("banal", "personal")):
+                continue
+            if item.get("kind") == "afterthought" and topic.startswith("afterthought:"):
+                if threads is None:
+                    threads = {row["id"]: row for row in self._jsonl(self.neo_dir / "open-threads.jsonl")}
+                thread = threads.get(topic.removeprefix("afterthought:"))
+                if (thread and visible_thread(thread, self.owner, now, include_corrected=True)
+                        and proof == _proof(thread) and item.get("text") == _afterthought_text(thread["text"])):
+                    offers.append(item)
+            elif item.get("kind") == "pattern-nudge":
+                ids = item.get("sourceIds")
+                if (not isinstance(ids, list) or not 3 <= len(ids) <= 500
+                        or not all(isinstance(k, str) for k in ids) or len(ids) != len(set(ids))):
+                    continue
+                if turns is None:
+                    turns = {row["id"]: row for row in self._pattern_turns()}
+                if (all(key in turns for key in ids) and proof == _proof([_proof(turns[k]) for k in ids])
+                        and topic == "p-" + hashlib.sha256(turns[ids[0]]["content"].encode()).hexdigest()[:12]
+                        and item.get("text") == _pattern_text(turns[ids[-1]]["content"])):
+                    offers.append(item)
+        return offers
 
     def mark_sent(self, message_ids: list[str]) -> None:
         pending = {item["id"]: item for item in self.pending_messages()}
@@ -356,4 +453,5 @@ class ProactiveEngine:
                 _append_jsonl(
                     self.state_dir / "proactive-outbox.jsonl",
                     {**pending[message_id], "status": "sent", "sentAt": _utcnow()},
+                    root=self.data_dir,
                 )

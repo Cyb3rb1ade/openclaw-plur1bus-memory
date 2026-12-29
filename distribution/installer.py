@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -49,7 +50,7 @@ def resolve_inside(root, relative):
     if not isinstance(relative, str) or not relative or "\\" in relative or ":" in relative:
         raise ValueError("invalid relative path")
     part = Path(relative)
-    if part.is_absolute() or any(p in {"..", "."} for p in relative.split("/")):
+    if part.is_absolute() or any(p in {"..", ".", ""} for p in relative.split("/")):
         raise ValueError("path traversal refused")
     target = root
     for component in part.parts:
@@ -135,6 +136,11 @@ def module_path_allowed(module_path, prefix, managed_plugin_root):
 
 
 def read_config(python, path):
+    """Decode a single config document without converting invalid empty values to a mapping."""
+    return _decode_config(python, path.read_text(encoding="utf-8"))
+
+
+def _decode_config(python, text):
     code = """
 import json,sys
 try:
@@ -146,9 +152,9 @@ except ModuleNotFoundError as error:
     _safe_load = YAML(typ='safe').load
 else:
     _safe_load = yaml.safe_load
-print(json.dumps(_safe_load(sys.stdin.read()) or {}))
+print(json.dumps(_safe_load(sys.stdin.read()), allow_nan=False))
 """
-    return json.loads(run_python(python, code, path.read_text(encoding="utf-8")))
+    return json.loads(run_python(python, code, text))
 
 
 def config_bytes(python, config):
@@ -171,6 +177,21 @@ else:
     sys.stdout.write(yaml.safe_dump(json.load(sys.stdin), allow_unicode=True, sort_keys=False))
 """
     return run_python(python, code, json.dumps(config)).encode("utf-8")
+
+
+def _checked_config(python, config):
+    """Require the emitted configuration to preserve the entire intended mapping."""
+    data = config_bytes(python, config)
+    if not isinstance(data, bytes) or not data.strip():
+        raise ValueError("empty Hermes config output")
+    try:
+        # PM can also provide JSON, a valid YAML subset.
+        actual = json.loads(data)
+    except json.JSONDecodeError:
+        actual = _decode_config(python, data.decode("utf-8"))
+    if json.dumps(actual, sort_keys=True) != json.dumps(config, sort_keys=True):
+        raise ValueError("generated Hermes config verification failed")
+    return data
 
 
 def environment_state(python):
@@ -918,8 +939,12 @@ def pm_selected_environment(home):
 
 
 def managed(relative):
-    return isinstance(relative, str) and any(relative.startswith(prefix) for prefix in (
-        "plugins/plur1bus/", "plugins/plur1bus-controls/", "desktop-plugins/plur1bus/"))
+    """Provider settings and their backups are user files, even under a plugin root."""
+    if not isinstance(relative, str) or any(part in {"", ".", ".."} for part in relative.split("/")):
+        return False
+    if re.fullmatch(r"plugins/plur1bus(?:-controls)?/config(?:[.]before-[^/]+)?[.]json", relative, re.I):
+        return False
+    return relative.startswith(("plugins/plur1bus/", "plugins/plur1bus-controls/", "desktop-plugins/plur1bus/"))
 
 
 def is_pm_native_cache_relative(relative):
@@ -1182,7 +1207,10 @@ def plan_install(bundle, home, profiles=None, python=None, activate=False, depen
             dest = resolve_inside(target, relative)
             if dest.exists() and not dest.is_file():
                 raise ValueError("file destination is not a regular file")
-            destinations[name + "/" + relative] = digest(dest.read_bytes()) if dest.exists() else None
+            previous_digest = digest(dest.read_bytes()) if dest.exists() else None
+            if relative not in payload and previous_digest is not None and previous_digest != old_files[relative]:
+                raise ValueError("obsolete installer file was modified; preserve local changes before upgrading")
+            destinations[name + "/" + relative] = previous_digest
     if pm_managed:
         bundled_manifest = resolve_inside(bundle, "payload/plugins/plur1bus/plugin.yaml")
         if not bundled_manifest.is_file():
@@ -1249,6 +1277,101 @@ def restore_runtimes(bundle, home, receipt_id, progress=None):
     return runtime_recovery.restore(bundle, home, receipt_id, progress, _runtime_api())
 
 
+def _file_digest(home, relative):
+    path = resolve_inside(home, relative)
+    if not path.exists():
+        return None
+    if not path.is_file():
+        raise ValueError("installation file changed to a non-file")
+    return digest(path.read_bytes())
+
+
+def _expected_files(plan):
+    """Use only destinations, profile config and receipts from the approved plan."""
+    paths = {relative: item["before"] for relative, item in plan.get("sharedDesktop", {}).items()}
+    for name in plan["profiles"]:
+        prefix = "" if name == "default" else "profiles/" + name + "/"
+        paths[prefix + "config.yaml"] = plan["configs"][name]
+        paths[prefix + (DESKTOP_RECEIPT if plan["desktopOnly"] else RECEIPT)] = plan["receipts"][name]
+    for key, sha in plan["destinations"].items():
+        profile, relative = key.split("/", 1)
+        paths[("" if profile == "default" else "profiles/" + profile + "/") + relative] = sha
+    return paths
+
+
+def _require_originals(home, expected):
+    if any(_file_digest(home, relative) != sha for relative, sha in expected.items()):
+        raise ValueError("installation files changed after review")
+
+
+def _require_wheels(bundle, manifest, plan):
+    for relative in plan["nativeWheels"] + plan["wheels"]:
+        if _file_digest(bundle, relative) != manifest["files"][relative]:
+            raise ValueError("distribution wheel checksum changed after review")
+
+
+def _backup_contents(transaction, relative, item):
+    """Verify the exact bytes returned for restoration, including after a long admission."""
+    path = resolve_inside(transaction, "before/" + relative)
+    if not path.is_file() or path.lstat().st_nlink != 1:
+        raise ValueError("installation backup is missing or linked")
+    data = path.read_bytes()
+    if digest(data) != item["before"]:
+        raise ValueError("installation backup checksum mismatch")
+    return data
+
+
+def _verify_backups(transaction, journal):
+    for relative, item in journal["files"].items():
+        if item["before"] is not None:
+            _backup_contents(transaction, relative, item)
+
+
+def _restore_file(home, transaction, relative, item, expected):
+    """Restore one verified preimage or retain a new file in the recovery directory."""
+    if is_pm_native_cache_relative(relative):
+        # An admitted generation can continue to reference these shared bytes.
+        return
+    actual = _file_digest(home, relative)
+    if actual == item["before"]:
+        return
+    if actual != expected:
+        raise ValueError("file changed during rollback; manual merge required")
+    destination = resolve_inside(home, relative)
+    if item["before"] is not None:
+        original = _backup_contents(transaction, relative, item)
+        if _file_digest(home, relative) != expected:
+            raise ValueError("file changed while reading installation backup")
+        atomic_write(destination, original)
+        if "beforeMode" in item and os.name != "nt":
+            os.chmod(destination, item["beforeMode"])
+        if "beforeMtimeNs" in item:
+            os.utime(destination, ns=(item["beforeMtimeNs"], item["beforeMtimeNs"]))
+    else:
+        removed = resolve_inside(transaction, "removed/" + relative)
+        if removed.exists():
+            raise ValueError("rollback destination already holds a recovered file")
+        removed.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(destination, removed)
+        if digest(removed.read_bytes()) != expected:
+            raise ValueError("removed installation file verification failed")
+    if _file_digest(home, relative) != item["before"]:
+        raise ValueError("restored file verification failed")
+
+
+def _recover_published(home, transaction, journal, published):
+    """Undo only this attempt's writes while the installer still owns the lock."""
+    failures = []
+    for relative in reversed(published):
+        item = journal["files"][relative]
+        try:
+            _restore_file(home, transaction, relative, item, item["after"])
+        except Exception as error:
+            # Continue restoring independent files without disclosing private diagnostics.
+            failures.append({"file": relative, "errorType": type(error).__name__})
+    return {"status": "review-required" if failures else "restored", "failures": failures}
+
+
 def apply_install(plan, confirmation, stopped=False, progress=None, *, stop_runtimes=False):
     """Apply a confirmed plan and emit profile-level progress when requested."""
     if stopped and stop_runtimes:
@@ -1271,8 +1394,11 @@ def apply_install(plan, confirmation, stopped=False, progress=None, *, stop_runt
     lifecycle = None
     writes_started = False
     installed = False
+    published = []
+    pm_attempted = False
+    expected_files = _expected_files(plan)
     journal = {"schema": 1, "status": "preparing", "home": str(home), "files": {}, "version": plan["version"],
-               "pipChanged": False, "pmSelections": [],
+               "installConfirmation": confirmation, "pipChanged": False, "pmSelections": [],
                "torch": None if plan["torch"] is None else dict(plan["torch"])}
     if plan.get("macOSPMVolumeSync"):
         journal["macOSPMVolumeSync"] = True
@@ -1310,7 +1436,13 @@ def apply_install(plan, confirmation, stopped=False, progress=None, *, stop_runt
             require_stopped_pm_gateways(home, plan["python"])
         selected = targets(home, plan["profiles"], plan["desktopOnly"])
         manifest = verify_bundle(bundle)
+        if _file_digest(bundle, MANIFEST) != plan["manifest"]:
+            raise ValueError("distribution manifest changed after review")
+        _require_originals(home, expected_files)
         incoming = shared_desktop_updates(bundle, home, selected, manifest, plan["desktopOnly"])
+        if ({key: digest(data) if data is not None else None for key, data in incoming.items()}
+                != {key: record["after"] for key, record in plan["sharedDesktop"].items()}):
+            raise ValueError("shared desktop update changed after review")
         pm_native_cache = plan.get("pmNativeCache", [])
         pm_native_sources = pm_native_source_paths(home, pm_native_cache)
         for entry in pm_native_cache:
@@ -1342,6 +1474,8 @@ def apply_install(plan, confirmation, stopped=False, progress=None, *, stop_runt
                     if plan["desktopOnly"] and not relative.startswith("desktop-plugins/plur1bus/"):
                         continue
                     data = resolve_inside(bundle, key).read_bytes()
+                    if digest(data) != sha:
+                        raise ValueError("distribution payload checksum changed after review")
                     if plan["pmManaged"] and relative.endswith("/pyproject.toml"):
                         plugin_root = relative.rsplit("/pyproject.toml", 1)[0]
                         if plugin_root in {"plugins/plur1bus", "plugins/plur1bus-controls"}:
@@ -1367,7 +1501,7 @@ def apply_install(plan, confirmation, stopped=False, progress=None, *, stop_runt
                         "beforeDisabled": sorted(set(plugins.get("disabled", []))),
                         "applied": False,
                     })
-                else:
+                elif not activation_status(config)["active"]:
                     memory = config.setdefault("memory", {})
                     plugins = config.setdefault("plugins", {})
                     if not isinstance(memory, dict) or not isinstance(plugins, dict):
@@ -1379,7 +1513,7 @@ def apply_install(plan, confirmation, stopped=False, progress=None, *, stop_runt
                     memory["memory_enabled"] = True
                     plugins["enabled"] = sorted(set(enabled) | {"plur1bus", "plur1bus-controls"})
                     plugins["disabled"] = [v for v in disabled if v not in {"plur1bus", "plur1bus-controls"}]
-                    incoming[prefix + "config.yaml"] = config_bytes(plan["python"], config)
+                    incoming[prefix + "config.yaml"] = _checked_config(plan["python"], config)
             receipt_data = {"schema": 1, "version": plan["version"], "files": receipt_files}
             if plan["pmManaged"] and pm_native_cache:
                 receipt_data["sharedFiles"] = {entry["cache"]: entry["sha256"] for entry in pm_native_cache}
@@ -1387,9 +1521,15 @@ def apply_install(plan, confirmation, stopped=False, progress=None, *, stop_runt
         for relative, data in incoming.items():
             destination = resolve_inside(home, relative)
             old = destination.read_bytes() if destination.exists() else None
+            old_digest = digest(old) if old is not None else None
+            if not is_pm_native_cache_relative(relative) and (
+                    relative not in expected_files or old_digest != expected_files[relative]):
+                raise ValueError("installation destination changed after review")
             if old is not None:
                 atomic_write(resolve_inside(transaction, "before/" + relative), old)
-            journal["files"][relative] = {"before": digest(old) if old is not None else None, "after": digest(data) if data is not None else None}
+            journal["files"][relative] = {"before": old_digest, "after": digest(data) if data is not None else None}
+            if old is not None and os.name != "nt":
+                journal["files"][relative]["beforeMode"] = stat.S_IMODE(destination.stat().st_mode) & 0o777
             if old is not None and relative.endswith("plugins/plur1bus/desktop/plugin.js"):
                 # Restoring a host marker also restores the source timestamp it
                 # refers to, so rollback cannot trigger a destructive recopy.
@@ -1397,8 +1537,12 @@ def apply_install(plan, confirmation, stopped=False, progress=None, *, stop_runt
         for request in pm_requests.values():
             relative = request["prefix"] + "config.yaml"
             old = request["beforeConfig"]
+            if digest(old) != expected_files[relative]:
+                raise ValueError("PM config changed after review")
             atomic_write(resolve_inside(transaction, "before/" + relative), old)
             journal["files"][relative] = {"before": digest(old), "after": None}
+            if os.name != "nt":
+                journal["files"][relative]["beforeMode"] = stat.S_IMODE(resolve_inside(home, relative).stat().st_mode) & 0o777
         record()
         if lifecycle is not None:
             lifecycle.verify_stopped()
@@ -1407,6 +1551,9 @@ def apply_install(plan, confirmation, stopped=False, progress=None, *, stop_runt
         if not plan["desktopOnly"] and not plan["pmManaged"]:
             if progress is not None:
                 progress({"phase": "installing-dependencies"})
+            _require_originals(home, expected_files)
+            _verify_backups(transaction, journal)
+            _require_wheels(bundle, manifest, plan)
             if plan["bootstrapPip"]:
                 writes_started = True
                 journal.update(status="bootstrapping-pip", pipChanged=True)
@@ -1453,8 +1600,10 @@ def apply_install(plan, confirmation, stopped=False, progress=None, *, stop_runt
                     command += ["--no-deps", "--force-reinstall"]
                 command += [str(resolve_inside(bundle, wheel)) for wheel in plan["nativeWheels"]]
                 command += [str(resolve_inside(bundle, wheel)) + ("[local-onnx]" if plan["dependencies"] and Path(wheel).name.startswith("plur1bus_hermes-") else "") for wheel in plan["wheels"]]
+                _require_wheels(bundle, manifest, plan)
                 subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True)
                 if plan["dependencies"]:
+                    _require_wheels(bundle, manifest, plan)
                     # Resolve dependencies normally, but do not let pip's same-
                     # version shortcut retain stale wheel code from an old build.
                     subprocess.run([plan["python"], "-I", "-m", "pip", "install", "--no-deps", "--force-reinstall",
@@ -1482,6 +1631,8 @@ def apply_install(plan, confirmation, stopped=False, progress=None, *, stop_runt
                        "'wheel import escaped target venv or managed Hermes plugin root'")
         if lifecycle is not None:
             lifecycle.verify_stopped()
+        _require_originals(home, expected_files)
+        _verify_backups(transaction, journal)
         writes_started = True
         journal["status"] = "writing-files"
         record()
@@ -1493,25 +1644,37 @@ def apply_install(plan, confirmation, stopped=False, progress=None, *, stop_runt
                 if digest(destination.read_bytes()) != digest(data):
                     raise ValueError("shared PM native wheel cache collision; no files were changed")
                 continue
+            if is_pm_native_cache_relative(relative):
+                atomic_create_verified(destination, data, digest(data))
+                continue
+            item = journal["files"][relative]
+            if _file_digest(home, relative) != item["before"]:
+                raise ValueError("installation file changed before publication")
+            if item["before"] == item["after"]:
+                continue
+            published.append(relative)
             if data is None:
-                if destination.exists():
-                    retired = resolve_inside(transaction, "retired/" + relative)
-                    retired.parent.mkdir(parents=True, exist_ok=True)
-                    os.replace(destination, retired)
+                retired = resolve_inside(transaction, "retired/" + relative)
+                retired.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(destination, retired)
             else:
-                if is_pm_native_cache_relative(relative):
-                    atomic_create_verified(destination, data, digest(data))
-                    continue
                 atomic_write(destination, data)
+                if "beforeMode" in item:
+                    os.chmod(destination, item["beforeMode"])
+        pending_configs = {request["prefix"] + "config.yaml" for request in pm_requests.values()}
         for index, (name, request) in enumerate(pm_requests.items()):
             before = request["beforeConfig"]
-            verify_pm_native_cache(home, pm_native_cache)
-            verify_pm_member_native_sources(home, selected, pm_native_cache)
-            journal.update(status="admitting-pm-profile", pendingPmProfile=name)
-            record()
             if progress is not None:
                 progress({"phase": "admitting-pm-profile", "profile": name, "completed": index, "total": len(pm_requests)})
             admission_options = {"require_volume_sync": True} if plan.get("macOSPMVolumeSync") else {}
+            verify_pm_native_cache(home, pm_native_cache)
+            verify_pm_member_native_sources(home, selected, pm_native_cache)
+            _verify_backups(transaction, journal)
+            _require_originals(home, {key: item["before" if key in pending_configs else "after"]
+                                      for key, item in journal["files"].items()})
+            journal.update(status="admitting-pm-profile", pendingPmProfile=name)
+            record()
+            pm_attempted = True
             run_pm_selection(home, request["target"], request["enabled"], request["disabled"], digest(before), **admission_options)
             config_path = resolve_inside(request["target"], "config.yaml")
             config_after_selection = config_path.read_bytes()
@@ -1525,10 +1688,17 @@ def apply_install(plan, confirmation, stopped=False, progress=None, *, stop_runt
             memory = config.setdefault("memory", {})
             if not isinstance(memory, dict):
                 raise ValueError("invalid Hermes memory configuration")
-            memory["provider"] = "plur1bus"
-            memory["memory_enabled"] = True
-            atomic_write(config_path, config_bytes(selected_python, config))
-            journal["files"][relative]["after"] = digest(config_path.read_bytes())
+            if not activation_status(config)["active"]:
+                memory["provider"] = "plur1bus"
+                memory["memory_enabled"] = True
+                data = _checked_config(selected_python, config)
+                if resolve_inside(home, relative).read_bytes() != config_after_selection:
+                    raise ValueError("PM config changed during activation")
+                atomic_write(config_path, data)
+                if "beforeMode" in journal["files"][relative]:
+                    os.chmod(config_path, journal["files"][relative]["beforeMode"])
+                journal["files"][relative]["after"] = digest(data)
+            pending_configs.remove(relative)
             journal.pop("pendingPmProfile")
             journal["status"] = "writing-files"
             record()
@@ -1542,6 +1712,7 @@ def apply_install(plan, confirmation, stopped=False, progress=None, *, stop_runt
                 verify_pm_materialized_native_sources(home, selected_environment, pm_native_cache)
             verify_pm_plugin_imports(selected_python, home, selected_environment,
                                      manifest, manifest["pythonVersion"])
+        _verify_backups(transaction, journal)
         for relative, state in journal["files"].items():
             destination = resolve_inside(home, relative)
             if (digest(destination.read_bytes()) if destination.exists() else None) != state["after"]:
@@ -1574,6 +1745,8 @@ def apply_install(plan, confirmation, stopped=False, progress=None, *, stop_runt
     except BaseException:
         if transaction is not None:
             if not installed:
+                if published and not pm_attempted:
+                    journal["fileRecovery"] = _recover_published(home, transaction, journal, published)
                 if writes_started:
                     journal.pop("runtimeRecovery", None)
                 journal["status"] = (("install-failed-recovery-required" if writes_started else "refused-restored")
@@ -1594,16 +1767,79 @@ def apply_install(plan, confirmation, stopped=False, progress=None, *, stop_runt
         lock.rmdir()
 
 
+def _rollback_selections(journal):
+    """Validate all profile references before any package declaration is restored."""
+    selections = journal.get("pmSelections", [])
+    if not isinstance(selections, list):
+        raise ValueError("invalid PM selection journal")
+    paths = {}
+    for item in selections:
+        if not isinstance(item, dict):
+            raise ValueError("invalid PM selection journal")
+        profile = item.get("profile")
+        enabled, disabled = item.get("beforeEnabled"), item.get("beforeDisabled")
+        if (not isinstance(profile, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", profile)
+                or profile in paths or type(item.get("applied", False)) is not bool
+                or not isinstance(enabled, list) or not isinstance(disabled, list)
+                or not all(isinstance(value, str) for value in enabled + disabled)):
+            raise ValueError("invalid PM selection journal")
+        relative = ("" if profile == "default" else "profiles/" + profile + "/") + "config.yaml"
+        if journal["files"].get(relative, {}).get("before") is None:
+            raise ValueError("PM selection has no matching config backup")
+        paths[profile] = relative
+    if "pendingPmProfile" in journal and journal["pendingPmProfile"] not in paths:
+        raise ValueError("invalid PM selection journal")
+    return selections, paths
+
+
+def _verify_rollback_plan(backup, journal, config_paths):
+    """Cross-check new receipts against the separate, approved input document."""
+    path = resolve_inside(backup, "plan.json")
+    if "installConfirmation" not in journal and not path.exists():
+        # Legacy recovery receipts can precede saved plans.
+        return
+    if not path.is_file() or path.lstat().st_nlink != 1:
+        raise ValueError("missing or linked installation plan")
+    plan = json.loads(path.read_bytes())
+    if not isinstance(plan, dict):
+        raise ValueError("invalid installation plan")
+    approved = {key: value for key, value in plan.items() if key not in {"confirmation", "bundle"}}
+    confirmation = digest(json.dumps(approved, sort_keys=True).encode())
+    if (confirmation != journal.get("installConfirmation", confirmation) or confirmation != plan.get("confirmation")
+            or plan.get("home") != journal["home"] or plan.get("version") != journal.get("version")):
+        raise ValueError("installation plan does not match the transaction")
+    members = set(plan["profiles"]) if plan.get("pmManaged") and plan["activate"] else set()
+    if set(config_paths) != members:
+        raise ValueError("PM selection differs from the installation plan")
+    expected = _expected_files(plan)
+    required = set(expected)
+    for name in plan["profiles"]:
+        relative = ("" if name == "default" else "profiles/" + name + "/") + "config.yaml"
+        if not plan["activate"] or (not plan.get("pmManaged") and plan.get("profileStatus", {}).get(name, {}).get("active")):
+            required.discard(relative)
+            if "installConfirmation" in journal:
+                expected.pop(relative)
+    for entry in plan.get("pmNativeCache", []):
+        expected[entry["cache"]] = None
+    if not required.issubset(journal["files"]) or any(
+            key not in expected or item["before"] != expected[key] for key, item in journal["files"].items()):
+        raise ValueError("backup file list or checksums differ from the approved installation plan")
+
+
 def rollback(home, transaction, confirmation=None, stopped=False):
+    """Preview or restore only validated files belonging to one local transaction."""
+    if not isinstance(transaction, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", transaction):
+        raise ValueError("invalid installation transaction identifier")
     home = root_path(home)
     backup = resolve_inside(home, "plur1bus-install-backups/" + transaction)
     raw = resolve_inside(backup, "journal.json").read_bytes()
     journal = json.loads(raw)
-    if journal.get("home") != str(home):
+    if not isinstance(journal, dict) or journal.get("home") != str(home):
         raise ValueError("backup belongs to another installation")
+    if not isinstance(journal.get("files"), dict):
+        raise ValueError("invalid rollback journal")
     current = {}
     for relative, item in journal["files"].items():
-        destination = resolve_inside(home, relative)
         # Restrict even a manipulated local journal to our explicit file domains.
         stripped = re.sub(r"^profiles/[A-Za-z0-9_-]{1,64}/", "", relative)
         if is_pm_native_cache_relative(stripped) and not is_pm_native_cache_relative(relative):
@@ -1613,14 +1849,22 @@ def rollback(home, transaction, confirmation=None, stopped=False):
                 and stripped not in {"config.yaml", RECEIPT, DESKTOP_RECEIPT}
                 and not managed(stripped)):
             raise ValueError("invalid rollback target")
-        sha = digest(destination.read_bytes()) if destination.exists() else None
+        if (not isinstance(item, dict) or not {"before", "after"}.issubset(item)
+                or any(value is not None and (not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{64}", value))
+                       for value in (item["before"], item["after"]))
+                or stripped == "config.yaml" and item["before"] is None):
+            raise ValueError("invalid rollback checksums")
+        if "beforeMode" in item and (type(item["beforeMode"]) is not int or not 0 <= item["beforeMode"] <= 0o777):
+            raise ValueError("invalid backup source mode")
+        if "beforeMtimeNs" in item and type(item["beforeMtimeNs"]) is not int:
+            raise ValueError("invalid backup source timestamp")
+        sha = _file_digest(home, relative)
         if sha not in {item["before"], item["after"]}:
             raise ValueError("file changed since installation; manual merge required: " + relative)
-        if item["before"] is not None and digest(resolve_inside(backup, "before/" + relative).read_bytes()) != item["before"]:
-            raise ValueError("backup checksum mismatch")
-        if "beforeMtimeNs" in item and (not isinstance(item["beforeMtimeNs"], int) or isinstance(item["beforeMtimeNs"], bool)):
-            raise ValueError("invalid backup source timestamp")
         current[relative] = sha
+    selections, config_paths = _rollback_selections(journal)
+    _verify_rollback_plan(backup, journal, config_paths)
+    _verify_backups(backup, journal)
     token = digest(raw + json.dumps(current, sort_keys=True).encode())
     if confirmation is None:
         return {"confirmation": token, "files": len(current), "pipRollback": False,
@@ -1632,59 +1876,34 @@ def rollback(home, transaction, confirmation=None, stopped=False):
     try:
         if rollback(home, transaction)["confirmation"] != token:
             raise ValueError("stale rollback")
-        selections = journal.get("pmSelections", [])
-        if not isinstance(selections, list):
-            raise ValueError("invalid PM selection journal")
         journal["status"] = "rollback-started"
+        journal.pop("runtimeRecovery", None)
+        journal.pop("pmRollbackFailures", None)
         atomic_write(backup / "journal.json", json.dumps(journal, indent=2).encode())
-
-        def restore_file(relative, item):
-            destination = resolve_inside(home, relative)
-            # A failed PM rollback may leave a published generation referring to
-            # these shared bytes. Retain content-addressed cache files rather
-            # than deleting shared state as part of one profile's rollback.
-            if is_pm_native_cache_relative(relative):
-                return
-            if item["before"] is not None:
-                atomic_write(destination, resolve_inside(backup, "before/" + relative).read_bytes())
-                if "beforeMtimeNs" in item:
-                    os.utime(destination, ns=(item["beforeMtimeNs"], item["beforeMtimeNs"]))
-            elif destination.exists():
-                # Recoverable removal, never recursively delete an installed tree.
-                removed = resolve_inside(backup, "removed/" + relative)
-                removed.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(destination, removed)
-
-        config_paths = {("" if row.get("profile") == "default" else "profiles/" + str(row.get("profile")) + "/") + "config.yaml"
-                        for row in selections if isinstance(row, dict)}
         try:
+            _require_originals(home, current)
+            _verify_backups(backup, journal)
             # Restore every package/project file before PM scans the workspace.
             # Otherwise PM would resolve dependencies against the new declarations
             # and the restored source could then fail its version/import guard.
             for relative, item in journal["files"].items():
-                if relative not in config_paths:
-                    restore_file(relative, item)
+                if relative not in config_paths.values():
+                    _restore_file(home, backup, relative, item, current[relative])
             journal["status"] = "rollback-files-restored-awaiting-pm"
             atomic_write(backup / "journal.json", json.dumps(journal, indent=2).encode())
 
             pm_failures = []
             pm_admission_attempted = False
             for selection in reversed(selections):
-                if not isinstance(selection, dict) or not isinstance(selection.get("profile"), str):
-                    raise ValueError("invalid PM selection journal")
                 profile = selection["profile"]
-                if profile != "default" and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", profile):
-                    raise ValueError("invalid PM selection journal")
-                enabled, disabled = selection.get("beforeEnabled"), selection.get("beforeDisabled")
-                if (not isinstance(enabled, list) or not isinstance(disabled, list)
-                        or not all(isinstance(value, str) for value in enabled + disabled)):
-                    raise ValueError("invalid PM selection journal")
-                profile_home = home if profile == "default" else resolve_inside(home, "profiles/" + profile)
-                config_path = resolve_inside(profile_home, "config.yaml")
+                enabled, disabled = selection["beforeEnabled"], selection["beforeDisabled"]
+                relative = config_paths[profile]
+                config_path = resolve_inside(home, relative)
+                profile_home = config_path.parent
                 current_config = config_path.read_bytes()
-                before_hash = journal["files"].get(
-                    ("" if profile == "default" else "profiles/" + profile + "/") + "config.yaml", {}
-                ).get("before")
+                if digest(current_config) != current[relative]:
+                    raise ValueError("PM config changed during rollback")
+                before_hash = journal["files"][relative]["before"]
                 # Admission can replace the dependency graph while preserving
                 # config bytes (an enabled plugin's version-only upgrade).
                 if (selection.get("applied") is True or journal.get("pendingPmProfile") == profile
@@ -1697,6 +1916,10 @@ def rollback(home, transaction, confirmation=None, stopped=False):
                         # contain paths, URLs, or environment details).
                         pm_failures.append({"profile": profile, "errorType": type(error).__name__})
                     else:
+                        current[relative] = _file_digest(home, relative)
+                        if current[relative] is None:
+                            raise ValueError("PM config disappeared during rollback")
+                        journal["files"][relative]["after"] = current[relative]
                         journal["status"] = "rollback-pm-profile-admitted"
                         journal["lastPmProfile"] = profile
                         atomic_write(backup / "journal.json", json.dumps(journal, indent=2).encode())
@@ -1704,14 +1927,11 @@ def rollback(home, transaction, confirmation=None, stopped=False):
             # Restore original config bytes last, after PM has seen old package
             # declarations. PM may publish a compatible regenerated graph; it
             # cannot guarantee byte-for-byte restoration of its prior generation.
-            for relative in config_paths:
-                if relative in journal["files"]:
-                    restore_file(relative, journal["files"][relative])
+            for relative in config_paths.values():
+                _restore_file(home, backup, relative, journal["files"][relative], current[relative])
             for relative, item in journal["files"].items():
-                if relative not in config_paths and item["before"] is None:
-                    # Newly-added files are removed earlier into the recoverable
-                    # backup tree; this second pass is intentionally idempotent.
-                    restore_file(relative, item)
+                if not is_pm_native_cache_relative(relative) and _file_digest(home, relative) != item["before"]:
+                    raise ValueError("rollback verification failed; preserve concurrent edits")
 
             if pm_failures:
                 journal["status"] = "files-restored-pm-repair-required"

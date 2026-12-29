@@ -14,7 +14,7 @@ def test_directory_project_installs_canonical_package():
                             ("plur1bus-controls", "plur1bus_controls")):
         data = tomllib.loads(BUILD.directory_project(package, module).decode())
         assert data["project"]["name"] == package
-        assert data["project"]["version"] == "7.29.2.post1"
+        assert data["project"]["version"] == "7.29.7"
         assert data["tool"]["setuptools"]["packages"] == [module]
         assert data["tool"]["setuptools"]["package-dir"] == {module: "."}
         assert "readme" not in data["project"]
@@ -75,3 +75,13 @@ def test_new_provider_modules_cannot_be_silently_missing_from_wheels(tmp_path, m
         BUILD.tracked_package("provider/src/runtime/")
     (package / "delivery.py").unlink()
     assert BUILD.tracked_package("provider/src/runtime/") == ["provider/src/runtime/active.py"]
+
+
+def test_profiles_have_iana_data_when_the_os_has_no_zone_database():
+    """Windows and minimal Linux images must resolve review and recall time zones."""
+    root = PATH.parents[1]
+    for doc in ((root / "plur1bus-hermes/pyproject.toml").read_text(),
+                (root / "catalog/plur1bus/pyproject.toml").read_text(),
+                BUILD.directory_project("plur1bus-hermes", "plur1bus_hermes").decode(),
+                BUILD.directory_project("plur1bus-hermes", "plur1bus_hermes", pm_arm_sources=True).decode()):
+        assert "tzdata>=2024.1" in tomllib.loads(doc)["project"]["dependencies"]

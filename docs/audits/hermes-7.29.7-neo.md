@@ -1,0 +1,24 @@
+# Hermes 7.29.7 Neo evidence, knowledge and private nudges
+
+Reviewed the OpenClaw changes from `v7.29.2` through `d3b9425038` against the native Hermes baseline `4c479ba820`. The main references are `lib/neo-arch.js`, `lib/interpretation-overlay.js`, `engine/knowledge/knowledge-pending.js` and the N58–60 sensitivity, verdict damage and knowledge ACL tests.
+
+## What changed
+
+- A private knowledge proposal now binds the exact canonical text, author and source context, claim dates, scope and protection decisions. Hermes validates these before review, on acceptance, after an optional model edit and during offline realignment. It checks previously approved sources before reusing their text. Conflicting identities, invalid source types, disputed claims, finite expiry and ambiguous rows prevent promotion. A historical `validUntil` remains independent of expiry.
+- Full source text, supporting evidence, the current metadata projection and retained merge ancestors contribute to sensitivity. A permissive truncated model verdict cannot clear a longer card. Missing, inconsistent or unprovable ancestry blocks the proposal, including a changed validity marker. An archived ancestor may provide retained evidence, never new permission. An explicit lost or damaged verdict must be repaired. A legacy original without a verdict column still receives the full deterministic check and requires human approval.
+- Each exact lookup covers at most 100 IDs. A page of obsolete candidates cannot conceal later eligible records. Prior approval suppresses an equivalent original only after checking the current evidence. A different author, session, turn, spacing or claim window keeps an independent proposal. Truncated approval journals block writes. New Neo events start on a fresh line after a broken tail, preserving the prior bytes.
+- Open threads use the complete human turn for sensitivity and injection checks before the 500-character display limit. German direct corrections also become threads. Recall, afterthoughts and the Obsidian open-thread list select the latest same-owner event before visibility checks. A named incomplete event invalidates its preceding entry. Unidentifiable damage suppresses preceding optional evidence. Explanations omit hidden IDs and untrusted score payloads. Agent mood remains private.
+- Nudges now bind current source records. Closed, edited, unavailable or newly confidential evidence cannot authorize a pending message. Pattern recognition scans at most the latest 500 owned journal records and rechecks full texts before dispatch. A separate private admission flag covers direct nudges from human turns. The turn journal remains excluded from direct model injection. Controls verify the private host route, profile, account, chat and actor before including a nudge.
+
+## Limits and verification
+
+Hermes uses deterministic rules and local LanceDB evidence. It has no OpenClaw sensitivity queue or equivalent remote reclassification worker. A missing parent, cycle, repeated ancestor or more than 100 distinct cards in one lineage conservatively prevents approval. Legacy pending knowledge proposals require a new preview. Older queued nudges without verifiable sources stay unsent. An unavailable prior approval can block a managed-file rewrite. No source or manual note is removed to resolve that ambiguity.
+
+The tests use temporary LanceDB 0.34.0 stores, local delivery adapters and fake model responses. Regressions first reproduced invalid approvals, stale decisions, unsafe nudges and mismatched routes. No production profile, real model request, remote message or deployment was exercised.
+
+The combined Python 3.12 run passed 811 tests and 64 subtests. Its one host-dependent skip passed separately with the installed Hermes source on the module path, a new temporary home and offline host settings. That check selected `native_hermes_authorized_tool_dispatch` in `test_scheduled_knowledge_729.py`. The combined run uses Bash or Zsh from the repository root.
+
+```sh
+export PYTHONPATH=plur1bus-hermes/src:plur1bus-controls/src:mtplx-embed/src
+python -B -m pytest -q -p no:cacheprovider plur1bus-hermes/tests/test_{neo_knowledge_7297,neo_journal_7297,knowledge_7272,knowledge_7273,knowledge_canonical_sources,knowledge_promotions,scheduled_knowledge_729,neo_retention,recall_overlay,evidence_7290,scope_consumers,recall_feature_gates}.py plur1bus-hermes/tests/test_{merge_policy_7297,store_merge_7292,store_sessions_7292,owner_review_729,automatic_merge,durable_merge,runtime_7290,scheduled_partitions_7290,scheduled_card_jobs_7295,security_followup_731}.py plur1bus-hermes/tests/test_{neo_threads_7297,proactive,proactive_delivery,proactive_efficiency,upstream_760_native,cognition,turn_identity,obsidian_maintenance,capture_retry,capture_retry_scopes,critical_delivery_7297,critical_eligibility_7297}.py
+```

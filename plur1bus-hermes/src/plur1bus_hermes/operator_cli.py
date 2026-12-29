@@ -71,7 +71,7 @@ def main(argv: list[str] | None = None) -> int:
     lexical = commands.add_parser("lexical-index", help="inspect the FTS index of this opted-in writer")
     lexical.add_argument("--apply", action="store_true", help="build a missing index in the existing writer table")
     obsidian = commands.add_parser("obsidian", help="review configured scoped workspace notes, never arbitrary browser paths")
-    obsidian.add_argument("action", choices=("plan", "apply", "watch"))
+    obsidian.add_argument("action", choices=("plan", "apply", "watch", "doctor"))
     obsidian.add_argument("--approved-revision")
     source_sync = commands.add_parser("source-sync")
     source_sync.add_argument("--source", required=True, type=Path)
@@ -130,6 +130,12 @@ def main(argv: list[str] | None = None) -> int:
             result = {"dryRun": not args.apply, **maintain_lexical_fts_index(runtime, apply=args.apply)}
             print(json.dumps(result, indent=2, sort_keys=True))
             return 1 if result["status"] == "failed" else 0
+        elif args.command == "obsidian" and args.action == "doctor":
+            from .operator_status import inspect_vault_views
+            health = inspect_vault_views(runtime)
+            if health is None:
+                raise ValueError("Obsidian diagnostics require the private agent workspace")
+            result = {"dryRun": True, "views": health}
         elif args.command == "obsidian":
             from .obsidian_sync import plan_obsidian_sync, apply_obsidian_sync, watch_obsidian
             from .runtime import Plur1busRuntime

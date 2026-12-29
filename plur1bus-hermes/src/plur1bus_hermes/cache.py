@@ -60,7 +60,6 @@ class EmbeddingCache:
             self._database.commit()
 
     def key(self, text: str, purpose: str = "passage") -> str:
-        normalized = " ".join(text.strip().split())
         payload = {
             "provider": self.config.get("provider"),
             "model": self.config.get("model"),
@@ -74,7 +73,9 @@ class EmbeddingCache:
                 key: value for key, value in self.config.items()
                 if not key.startswith("cache") and key not in {"_scopeId", "dimensions", "model", "provider"}
             }, sort_keys=True, default=str).encode("utf-8")).hexdigest(),
-            "textHash": hashlib.sha256(normalized.encode("utf-8")).hexdigest(),
+            # An old normalized key might point at a different input. A
+            # distinct hash domain prevents reuse even for pre-trimmed text.
+            "exactTextHash": hashlib.sha256(text.encode("utf-8")).hexdigest(),
         }
         return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 

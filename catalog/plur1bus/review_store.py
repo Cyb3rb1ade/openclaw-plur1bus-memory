@@ -57,7 +57,9 @@ def _private_database(root: Path) -> Path:
         if candidate == directory:
             if not stat.S_ISDIR(attrs.st_mode):
                 raise Unavailable()
-        elif not stat.S_ISREG(attrs.st_mode) or attrs.st_nlink != 1:
+        elif (not stat.S_ISREG(attrs.st_mode) or attrs.st_nlink != 1
+              or (candidate == path and attrs.st_size == 0)):
+            # A truncated queue must never appear to have no prior decisions.
             raise Unavailable()
         if os.name == "posix" and attrs.st_uid != os.getuid():
             raise Unavailable()
@@ -87,6 +89,18 @@ CREATE TABLE IF NOT EXISTS tickets(
     remainder TEXT NOT NULL, deadline INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS review_references ON tickets(proposal,channel,route);
+CREATE TABLE IF NOT EXISTS morning_bundles(
+    id TEXT PRIMARY KEY, agent TEXT NOT NULL, target TEXT NOT NULL, created INTEGER NOT NULL,
+    revision TEXT NOT NULL, payload TEXT NOT NULL, sent INTEGER NOT NULL, evening INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS morning_target ON morning_bundles(agent,target,created);
+CREATE TABLE IF NOT EXISTS morning_rejections(
+    agent TEXT NOT NULL, target TEXT NOT NULL, source TEXT NOT NULL,
+    PRIMARY KEY(agent,target,source)
+);
+CREATE TABLE IF NOT EXISTS morning_runs(
+    target TEXT NOT NULL, job TEXT NOT NULL, day TEXT NOT NULL, PRIMARY KEY(target,job)
+);
 """
 
 
@@ -153,6 +167,13 @@ class ReviewStore:
         saved = self.db.execute("SELECT store FROM instances WHERE agent=?", (self.agent,)).fetchone()
         if saved and saved["store"] == stamp:
             return
+        if saved:
+            # A restored copy is never evidence of an outstanding approval, even
+            # if it contains the card and the original reference together.
+            self.db.execute("DELETE FROM tickets WHERE proposal IN "
+                            "(SELECT id FROM morning_bundles WHERE agent=?)", (self.agent,))
+            self.db.execute("UPDATE morning_bundles SET revision='restored',payload='{}',sent=1,evening=0 "
+                            "WHERE agent=?", (self.agent,))
         rows = self.db.execute(
             "SELECT * FROM reviews WHERE agent=? AND status='pending'", (self.agent,),
         ).fetchall()
@@ -162,7 +183,10 @@ class ReviewStore:
 
     def expire(self):
         current = now_ms()
-        self.db.execute("DELETE FROM tickets WHERE deadline<=?", (current,))
+        # Morning references follow their bundle's live age setting. The
+        # protected bundle sweep removes all channels together, including on a
+        # shortened lifetime. A deadline extension must also survive a restart.
+        self.db.execute("DELETE FROM tickets WHERE deadline<=? AND verb NOT LIKE 'morning:%'", (current,))
         rows = self.db.execute(
             "SELECT * FROM reviews WHERE agent=? AND status='pending' AND deadline<=?",
             (self.agent, current),
@@ -254,13 +278,25 @@ class ReviewStore:
             (digest(secret), route, channel),
         ).rowcount
 
-    def redeem(self, route, channel, secret, verb=None):
+    def redeem(self, route, channel, secret, verb=None, *, reply_to_id=""):
         ticket = self.db.execute(
-            "SELECT * FROM tickets WHERE hash=? AND route=? AND channel=? AND deadline>?",
+            "SELECT * FROM tickets WHERE hash=? AND route=? AND channel=? "
+            "AND (deadline>? OR verb LIKE 'morning:%')",
             (digest(secret), route, channel, now_ms()),
         ).fetchone()
         if not ticket or (verb and verb != ticket["verb"]):
             raise Unavailable()
+        if ticket["verb"].startswith("morning:"):
+            # Only morning_review.answer may execute this ticket. Recheck the
+            # current lifetime here too, before consuming any sibling.
+            from .morning_store import _max_age
+            bundle = self.db.execute("SELECT created FROM morning_bundles WHERE agent=? AND id=?",
+                                     (self.agent, ticket["proposal"])).fetchone()
+            if not bundle or bundle["created"] + _max_age(self.domain) <= now_ms():
+                raise Unavailable()
+            state = json.loads(ticket["remainder"])
+            if reply_to_id and len(state) > 2 and state[2] != digest(str(reply_to_id)):
+                raise Unavailable()
         self.db.execute("DELETE FROM tickets WHERE family=?", (ticket["family"],))
         self.db.commit()
         return ticket

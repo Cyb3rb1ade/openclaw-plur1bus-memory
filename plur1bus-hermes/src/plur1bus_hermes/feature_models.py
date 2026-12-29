@@ -5,6 +5,8 @@ name into another provider's endpoint with that provider's credentials.
 """
 from __future__ import annotations
 
+from .agent_options import option_row
+
 import copy
 import re
 from typing import Any
@@ -54,7 +56,7 @@ def display_model(value: object) -> str | None:
 def knowledge_primary_model(config: dict, agent_id: str) -> str | None:
     """Return the profile's route alias, even when its wire model has a different ID."""
     router = _object(config.get("llmRouter"))
-    overrides = _object(_object(router.get("agentModels")).get(agent_id))
+    overrides = _object(option_row(router.get("agentModels"), agent_id))
     model = (_model(overrides.get("schicht15")) or _model(overrides.get("*"))
              or _model(_object(config.get("schicht15")).get("model"))
              or _model(_object(config.get("llm")).get("model")) or _model(router.get("defaultModel")))
@@ -84,7 +86,7 @@ def resolve_feature_route(config: dict, base: dict, agent_id: str, purpose: str)
     if feature not in FEATURE_PATHS:
         return copy.deepcopy(base)
     router = _object(config.get("llmRouter"))
-    overrides = _object(_object(router.get("agentModels")).get(agent_id))
+    overrides = _object(option_row(router.get("agentModels"), agent_id, strict=True))
     selected = _model(overrides.get(feature)) or _model(overrides.get("*"))
     if selected:
         catalog = configured_routes(config)

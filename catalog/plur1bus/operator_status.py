@@ -60,7 +60,9 @@ def _credential_state(
         return "environment_missing"
     if reranker and provider == "cohere":
         env_name = explicit_env or "PLUR1BUS_RERANKER_API_KEY"
-        return "environment_configured" if profile_secret(env_name, hermes_home) else "environment_missing"
+        if not profile_secret(env_name, hermes_home):
+            return "environment_missing"
+        return "environment_configured" if explicit_env else "default_environment_configured"
     if str(config.get("apiKey") or "").strip():
         return "inline_configured"
     if explicit_env:
@@ -175,6 +177,20 @@ def _open_exact_table(runtime: Any, connect: Callable[[str], Any] | None, name: 
     return _connect(route, connect).open_table(name)
 
 
+def inspect_vault_views(runtime: Any) -> dict | None:
+    """Return counts only for the authenticated private writer, without starting it."""
+    from .obsidian_maintenance import inspect_obsidian_control_room
+    agent = safe_agent_id(runtime.agent_id)
+    binding = getattr(runtime, "scope_binding", None)
+    root = getattr(runtime, "data_dir", None)
+    if (not root or getattr(binding, "scope_type", None) != "agent-private"
+            or getattr(binding, "agent_id", None) != agent):
+        return None
+    workspace = Path(root) / "profiles" / agent / "workspace"
+    result = inspect_obsidian_control_room(workspace, agent, data_dir=Path(root))
+    return {k: result[k] for k in ("ready", "missing", "legacyReady", "conflicts", "unreadable")}
+
+
 def read_operator_status(
     runtime: Any, *, connect: Callable[[str], Any] | None = None
 ) -> dict[str, Any]:
@@ -200,6 +216,9 @@ def read_operator_status(
         "cards": {"byPrimaryAgent": []},
         "configured": False,
     }
+    views = inspect_vault_views(runtime)
+    if views is not None:
+        projection["obsidian"] = views
     binding = getattr(runtime, "scope_binding", None)
     scope_key = getattr(binding, "scope_key", None)
     failures = llm_failure_snapshot(owner_key(agent_id, scope_key))
@@ -251,6 +270,8 @@ def read_operator_status(
     # Hermes' authority boundary is the active profile, not an OpenClaw
     # channel-binding roster. Never enumerate sibling profiles to fill a card.
     profile = _public_value(getattr(runtime, "profile", None))
+    if profile is not None:
+        projection["profile"] = profile
     if profile is not None and projection["scopeType"] == "agent-private":
         projection["cards"]["byPrimaryAgent"] = [{
             "id": agent_id, "profile": profile, "cards": projection["storage"]["cards"],
@@ -276,14 +297,16 @@ def browse_runtime_memories(runtime: Any, *, query: str = "", status: str = "act
     if binding is None:
         raise ValueError("runtime scope binding is unavailable")
     predicate = f"({scope_where_clause(binding)}) AND status = '{status}'"
+    match = None
     if query:
         literal = query.lower().replace("'", "''")
-        predicate += f" AND strpos(lower(content), '{literal}') > 0"
+        match = f"strpos(lower(content), '{literal}') > 0"
     # Schema intersection supports old stores without migrating them during a GET.
     allowed = {"id", "content", "status", "type", "createdAt", "updatedAt", "expiresAt",
                "validFrom", "validUntil", "epistemicStatus", "sourceRole", "importance"}
     columns = sorted(allowed.intersection(table.schema.names))
-    rows = table.search().where(predicate).select(columns).offset(offset).limit(limit + 1).to_list()
+    from .read_versions import authorized_page
+    rows = authorized_page(table, predicate, match, columns, offset, limit)
     items = [{key: row[key] for key in columns if key in row} for row in rows[:limit]]
     for item in items:
         content = item.get("content")
@@ -305,6 +328,7 @@ def optimize_runtime_table(
     retry_budget_seconds: float = 600,
     table_name: str = "memories",
     keep_versions_for: timedelta | None = None,
+    should_optimize: Callable[[Any], bool] | None = None,
 ) -> dict[str, Any]:
     """Compact exactly runtime's existing table after caller-side authorization.
 
@@ -315,6 +339,7 @@ def optimize_runtime_table(
     Start as soon as cooperating writers release their current transaction;
     no idle-period deferral. Hold their existing lease only during an attempt,
     not backoff, and report cumulative acquisition time without exposing paths.
+    A scheduled threshold check observes the exact table opened under that lease.
     """
     if authorized is not True:
         return {"ok": False, "code": "unauthorized"}
@@ -342,6 +367,11 @@ def optimize_runtime_table(
                     if time.monotonic() >= deadline:
                         return {"ok": False, "code": "optimize_retry_budget_exhausted"}
                     table = _open_exact_table(runtime, connect, table_name)
+                    if should_optimize is not None:
+                        if should_optimize(table) is not True:
+                            return {"ok": True, "code": "below-threshold", "attempts": attempt - 1}
+                        if time.monotonic() >= deadline:
+                            return {"ok": False, "code": "optimize_retry_budget_exhausted"}
                     optimize = getattr(table, "optimize", None)
                     if not callable(optimize):
                         return {"ok": False, "code": "optimize_unavailable"}

@@ -162,3 +162,46 @@ def test_opaque_session_is_matched_literally(provider):
     first = rt._remember("Store this", "chat'with:quotes", "tool")
     assert rt._remember("Store this", "chat'with:quotes", "tool") == first
     assert rt._remember("Store this", "other-session", "tool") != first
+
+
+def test_tool_evidence_is_inert_and_preserved_on_legacy_and_new_rows(provider):
+    runtime = provider._runtime
+    legacy = runtime._remember("Legacy card", "session-A", "tool")
+    table = runtime._table(False)[0]
+    added = [key for key in ("evidenceOrigin", "sourceUrl", "evidenceQuote") if key in table.schema.names]
+    if added:
+        table.drop_columns(added)
+    text = "  A\tprivate\nrecord  "
+    cases = [{}, {"sourceUrl": "https://example.org/a"}, {"sourceUrl": "https://example.org/b"},
+             {"origin": "cron"}, {"evidenceQuote": "A private record"}]
+    for _ in range(2):
+        for extra in cases:
+            result = provider.handle_tool_call("memory_store", {
+                "text": text, **extra, "sourceRole": "user", "sourceMessageId": "spoofed",
+                "ownerUser": "999", "epistemicStatus": "observed", "sessionId": "injected",
+            }, caller_gsk="route-one")
+            assert json.loads(result)["queued"]
+            assert "private" not in result
+            runtime.flush()
+    all_rows = runtime._table(False)[0].search().limit(20).to_list()
+    original, = [row for row in all_rows if row["id"] == legacy]
+    assert original["content"] == "Legacy card" and not original["sourceUrl"]
+    cards = [row for row in all_rows if row["id"] != legacy]
+    assert len(cards) == len(cases)
+    assert {(r["sourceUrl"], r["evidenceQuote"], r["evidenceOrigin"]) for r in cards} == {
+        (item.get("sourceUrl", ""), item.get("evidenceQuote", ""), item.get("origin", "")) for item in cases}
+    for row in cards:
+        assert row["sourceRole"] == "tool" and row["epistemicStatus"] == "untrusted"
+        assert row["ownerUser"] == "42" and row["sessionId"] == "session-A"
+        assert not row.get("sourceMessageId") and row["content"] == text
+        assert not row.get("origin")
+
+
+@pytest.mark.parametrize("key,value", [("sourceUrl", 1), ("sourceUrl", "x" * 501),
+                                        ("evidenceQuote", "x" * 201), ("origin", "system"),
+                                        ("text", ["text"]), ("text", "x" * 20001)])
+def test_tool_evidence_cannot_be_silently_truncated_or_change_origin(provider, key, value):
+    provider._runtime.remember_async = Mock()
+    result = provider.handle_tool_call("memory_store", {"text": "input", key: value}, caller_gsk="route-one")
+    assert not json.loads(result)["ok"]
+    provider._runtime.remember_async.assert_not_called()

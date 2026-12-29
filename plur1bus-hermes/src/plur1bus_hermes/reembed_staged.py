@@ -11,22 +11,28 @@ from __future__ import annotations
 
 import hashlib
 import json
-import logging
 import math
 import os
 import re
-from .embedding_text import prepare_embedding_text
-from . import file_lock as fcntl
+import struct
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from .namespaces import resolve_namespace_routes
+from . import file_lock as fcntl
+from .card_ownership import identity_key, validate_card
+from .deletion_history import DeletionIndex
+from .embedding_text import prepare_embedding_text
+from .generation import _atomic_json, _read_json_existing, _reject_symlink_components
+from .restore_guard import assert_restore_idle
+from .tombstone import TombstoneRegistryReadError
+from .writer_lock import writer_lock
 from .runtime import EmbeddingBackend
 from .validation import ValidationError, safe_agent_id
 
-_PLAN_VERSION = 1
+_PLAN_VERSION = 2
 _CHECKPOINT = "reembed-staged-checkpoint.json"
 _PLAN_ID_RE = re.compile(r"^[0-9a-f]{24}$")
 
@@ -226,26 +232,130 @@ def _checkpoint_path(target: Path) -> Path:
     return target / _CHECKPOINT
 
 
-def _write_checkpoint(path: Path, value: Mapping[str, Any]) -> None:
-    if path.is_symlink():
-        raise ValidationError("staged re-embedding checkpoint is unsafe")
-    temporary = path.with_suffix(".tmp")
-    if temporary.is_symlink():
-        raise ValidationError("staged re-embedding checkpoint is unsafe")
-    temporary.write_text(json.dumps(value, sort_keys=True, indent=2), encoding="utf-8")
-    os.replace(temporary, path)
+class ReembedProviderPause(RuntimeError):
+    """Safe resume information for the current explicit stage, without raw provider details."""
+
+    def __init__(self, kind: str, cursor: int, cards: int, retry_after_ms: int):
+        self.kind, self.cursor, self.cards = kind, cursor, cards
+        self.retry_after_ms = retry_after_ms
+        super().__init__(f"re-embedding paused ({kind}) after {cursor}/{cards} cards")
 
 
-def _read_checkpoint(path: Path) -> dict[str, Any]:
-    if path.is_symlink():
-        raise ValidationError("staged re-embedding checkpoint is unsafe")
+def _retry_after_ms(headers):
+    if not hasattr(headers, "items"):
+        return 0
+    values = {k.lower(): str(v).strip() for k, v in headers.items() if isinstance(k, str)}
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
-        raise ValidationError("staged re-embedding checkpoint is unavailable") from error
-    if not isinstance(value, dict):
-        raise ValidationError("staged re-embedding checkpoint is invalid")
+        if "retry-after-ms" in values:
+            wait = float(values["retry-after-ms"])
+        else:
+            value = values.get("retry-after", "")
+            if not value:
+                return 0
+            try:
+                wait = float(value) * 1000
+            except ValueError:
+                wait = (parsedate_to_datetime(value) - datetime.now(timezone.utc)).total_seconds() * 1000
+        return max(0, int(wait))
+    except (ValueError, OverflowError, TypeError):
+        return 0
+
+
+def _provider_pause(error):
+    # The native HTTP clients intentionally sanitize remote errors. Inspect
+    # their exception chain for status and delay only, never serialize the body.
+    for _ in range(4):
+        if error is None or isinstance(error, ValidationError):
+            return None
+        response = getattr(error, "response", None)
+        code = getattr(error, "code", None)
+        status = getattr(error, "status_code", None) or getattr(response, "status_code", None) or code
+        retry = _retry_after_ms(getattr(error, "headers", None) or getattr(response, "headers", None))
+        if code in ("insufficient_quota", "billing_hard_limit_reached", "quota_exceeded") or status == 402:
+            return {"kind": "quota", "retryAfterMs": 0}
+        if status == 429:
+            return {"kind": "rate_limit", "retryAfterMs": retry}
+        if status in (408, 500, 502, 503, 504) or isinstance(error, (TimeoutError, ConnectionError)):
+            return {"kind": "outage", "retryAfterMs": retry}
+        if isinstance(status, int) and 400 <= status < 500:
+            return None
+        error = error.__cause__ or error.__context__
+    return None
+
+
+def _write_checkpoint(path: Path, value: Mapping[str, Any]) -> None:
+    """Commit via private, fsynced replacement. A torn checkpoint never advances the cursor."""
+    _atomic_json(path, {**value, "digest": _digest(value)})
+
+
+def _read_checkpoint(path: Path, plan: Mapping[str, Any]) -> dict[str, Any]:
+    value = _read_json_existing(path, label="staged checkpoint")
+    if not value or value.pop("digest", None) != _digest(value) or value.get("plan") != dict(plan):
+        raise ValidationError("staged checkpoint is damaged or belongs to another plan")
+    cursor, completed = value.get("cursor"), value.get("completed")
+    initialized = value.get("tableInitialized")
+    if (type(cursor) is not int or not 0 <= cursor <= plan["sourceCards"]
+            or type(value.get("written")) is not int or value["written"] != cursor
+            or type(completed) is not bool or type(initialized) is not bool
+            or initialized != bool(cursor or completed)
+            or completed != (cursor == plan["sourceCards"] and initialized)
+            or not re.fullmatch("[a-f0-9]{64}", str(value.get("vectorDigest") or ""))):
+        raise ValidationError("staged checkpoint cursor is invalid")
+    pending = value.get("pending")
+    if pending is not None and (completed or not isinstance(pending, dict)
+            or type(pending.get("end")) is not int
+            or not cursor <= pending["end"] <= min(cursor + 1000, plan["sourceCards"])
+            or pending["end"] == cursor and cursor != plan["sourceCards"]
+            or not re.fullmatch("[a-f0-9]{64}", str(pending.get("vectorDigest") or ""))):
+        raise ValidationError("invalid pending staged write")
+    pause = value.get("pause")
+    if pause is not None and (not isinstance(pause, dict) or pause.get("kind") not in ("outage", "quota", "rate_limit")
+            or type(pause.get("retryAfterMs")) is not int or pause["retryAfterMs"] < 0):
+        raise ValidationError("invalid staged provider pause")
     return value
+
+
+def _validate_sources(data_dir, agent_id, rows, metadata):
+    try:
+        history = DeletionIndex.read(data_dir, agent_id)
+    except TombstoneRegistryReadError as error:
+        raise ValidationError("unavailable deletion registry") from error
+
+    def indexed(records):
+        by_id = {}
+        for row in records:
+            key = row.get("id")
+            if not isinstance(key, str) or not key.strip() or key != key.strip():
+                raise ValidationError("missing source identity")
+            key = identity_key(key)
+            if key in by_id:
+                raise ValidationError("reembedding_duplicate_ids")
+            by_id[key] = row
+        return by_id
+
+    cards = indexed(rows)
+    details = indexed(metadata.to_pylist()) if metadata is not None else {}
+    if details.keys() - cards.keys():
+        raise ValidationError("unbound source metadata")
+    for key, row in cards.items():
+        validate_card(agent_id, row, details.get(key))
+        if row.get("status") != "deleted" and history.blocks(row):
+            raise ValidationError("source still contains a recorded deletion")
+
+
+def _safe_tables(directory):
+    for table in ("memories.lance", "metadata.lance"):
+        _reject_symlink_components(directory, directory / table, message="unsafe staged table path")
+
+
+def _staging_source(plan, data_dir, agent_id, config):
+    from .generation import generation_namespace, read_generation
+
+    assert_restore_idle(data_dir)
+    active = read_generation(data_dir, agent_id, generation_namespace(config))
+    expected = active["targetRoute"] if active else str(_exact_source_route(data_dir, agent_id, config))
+    if expected != plan.get("sourceRoute"):
+        raise ValidationError("staged re-embedding active source changed")
 
 
 def plan_staged_reembed(
@@ -254,21 +364,34 @@ def plan_staged_reembed(
 ) -> dict[str, Any]:
     """Plan an immutable re-embedding or an explicit schema-only conversion."""
     agent_id = safe_agent_id(agent_id)
+    assert_restore_idle(data_dir)
     source = _exact_source_route(Path(data_dir).expanduser().absolute(), agent_id, config)
     from .generation import read_generation, generation_namespace
     active = read_generation(data_dir, agent_id, generation_namespace(config))
     if active is not None:
         source = Path(active["targetRoute"])
-    rows, source_version, source_fingerprint = _source_snapshot(source, connect)
+    _safe_tables(source)
+    rows, source_version, source_fingerprint, metadata = _snapshot_with_metadata(source, connect)
+    _validate_sources(data_dir, agent_id, rows, metadata)
     if not rows and not allow_empty_schema:
         raise ValidationError("source table is empty; no re-embedding is required")
     return _make_plan(source, agent_id, rows, source_version, source_fingerprint, config)
 
 
+def _plan_id(version, source, agent_id, source_version, source_pin, target_pin, cards):
+    """Retain the exact v1 identity for active stores while separating new stage receipts."""
+    material = {"source": source, "sourceVersion": source_version,
+                "sourceFingerprint": source_pin, "target": target_pin}
+    if version == 2:
+        material.update(planVersion=version, agentId=agent_id, sourceCards=cards)
+    return _digest(material)[:24]
+
+
 def _make_plan(source: Path, agent_id: str, rows: list[dict[str, Any]], source_version: str, source_fingerprint: str, config: Mapping[str, Any]) -> dict[str, Any]:
     """Build the sole accepted plan shape from verified current inputs."""
     target = _embedding_fingerprint(config)
-    plan_id = _digest({"source": str(source), "sourceVersion": source_version, "sourceFingerprint": source_fingerprint, "target": target["fingerprint"]})[:24]
+    plan_id = _plan_id(_PLAN_VERSION, str(source), agent_id, source_version, source_fingerprint,
+                       target["fingerprint"], len(rows))
     return {
         "planVersion": _PLAN_VERSION,
         "planId": plan_id,
@@ -290,7 +413,8 @@ def _validate_plan(plan: Mapping[str, Any], data_dir: Path, agent_id: str, confi
 
 
 def _validated_snapshot(plan: Mapping[str, Any], data_dir: Path, agent_id: str, config: Mapping[str, Any], connect: Callable[[str], Any] | None) -> tuple[Path, list[dict[str, Any]], Any]:
-    if not isinstance(plan, Mapping) or int(plan.get("planVersion", 0)) != _PLAN_VERSION or str(plan.get("agentId") or "") != agent_id:
+    assert_restore_idle(data_dir)
+    if not isinstance(plan, Mapping) or plan.get("planVersion") != _PLAN_VERSION or str(plan.get("agentId") or "") != agent_id:
         raise ValidationError("staged re-embedding plan does not match this agent")
     source = _exact_source_route(data_dir, agent_id, config)
     from .generation import _source_route, _read_pointer_raw, generation_namespace
@@ -303,9 +427,11 @@ def _validated_snapshot(plan: Mapping[str, Any], data_dir: Path, agent_id: str, 
         raise ValidationError("staged re-embedding active source changed")
     if str(source) != str(plan.get("sourceRoute") or ""):
         raise ValidationError("staged re-embedding source route changed")
+    _safe_tables(source)
     rows, version, fingerprint, metadata = _snapshot_with_metadata(source, connect)
     if version != str(plan.get("sourceVersion") or "") or fingerprint != str(plan.get("sourceFingerprint") or ""):
         raise ValidationError("source table changed; create a new staged plan")
+    _validate_sources(data_dir, agent_id, rows, metadata)
     expected = _make_plan(source, agent_id, rows, version, fingerprint, config)
     if dict(plan) != expected:
         raise ValidationError("staged re-embedding plan does not match verified source and target")
@@ -317,98 +443,183 @@ def _finite_vector(vector: Any, dimensions: int) -> list[float]:
         vector = vector.tolist()
     if not isinstance(vector, (list, tuple)) or len(vector) != dimensions:
         raise ValidationError("staged embedding dimensions mismatch")
+    if any(type(value) not in (int, float) for value in vector):
+        raise ValidationError("staged embedding contains a non-number")
     values = [float(value) for value in vector]
-    if any(not math.isfinite(value) for value in values):
+    if any(not math.isfinite(value) or abs(value) > 3.4028234663852886e38 for value in values):
         raise ValidationError("staged embedding contains non-finite values")
     return values
 
 
-def _target_row_count(target: Path, connect: Callable[[str], Any] | None) -> int:
-    """Count staged rows through the table so checkpoint recovery cannot duplicate."""
-    table = _connect(target, connect).open_table("memories")
-    count = getattr(table, "count_rows", None)
-    if callable(count):
-        value = count()
-        if isinstance(value, int) and value >= 0:
-            return value
-    return len(table.to_arrow().to_pylist())
+def _vector_digest(previous, cards, dimensions):
+    """Hash exact float32 values in source order, independent of provider precision."""
+    current = bytes.fromhex(previous)
+    for row in cards:
+        vector = _finite_vector(row.get("vector"), dimensions)
+        current = hashlib.sha256(current + struct.pack(f"<{dimensions}f", *vector)).digest()
+    return current.hex()
+
+
+def _initial(plan):
+    return {"plan": dict(plan), "cursor": 0, "written": 0, "completed": False,
+            "tableInitialized": False, "vectorDigest": _digest(plan), "pending": None, "pause": None}
+
+
+def _verified_cursor(target, plan, rows, metadata, connect):
+    """Inspect a complete prefix or settle one prepared batch after a lost acknowledgement."""
+    if target.is_symlink():
+        raise ValidationError("staged re-embedding target is unsafe")
+    if not target.exists():
+        return _initial(plan), False
+    if not target.is_dir() or target.resolve() != target:
+        raise ValidationError("staged re-embedding target is unsafe")
+    if not any(target.iterdir()):
+        return _initial(plan), False
+    _safe_tables(target)
+    checkpoint = _read_checkpoint(_checkpoint_path(target), plan)
+    database = _connect(target, connect)
+    initialized = checkpoint["tableInitialized"]
+    if initialized or _metadata_snapshot(database) is not None:
+        _check_metadata(database, metadata)
+    if hasattr(database, "__contains__") and "memories" not in database:
+        table = None
+    else:
+        try:
+            table = database.open_table("memories")
+        except KeyError:
+            table = None
+    if table is None:
+        if initialized:
+            raise ValidationError("staged target table is unavailable")
+        return checkpoint, False
+    _check_metadata(database, metadata)
+    arrow = table.to_arrow()
+    dimensions = plan["targetEmbedding"]["dimensions"]
+    if hasattr(arrow, "schema") and getattr(arrow.schema.field("vector").type, "list_size", None) != dimensions:
+        raise ValidationError("staged table has the wrong vector schema")
+    target_rows = arrow.to_pylist()
+    pending = checkpoint["pending"]
+    settled = pending and len(target_rows) == pending["end"]
+    if (not settled and (not initialized or len(target_rows) != checkpoint["cursor"])):
+        raise ValidationError("staged target/checkpoint mismatch")
+    # Each source ID is unique, so a different scan order is harmless.
+    index = {row["id"]: row for row in target_rows}
+    prefix = rows[:len(target_rows)]
+    ordered = []
+    for expected in prefix:
+        row = index.get(expected["id"])
+        if row is None or {**row, "vector": expected.get("vector")} != expected:
+            raise ValidationError("staged target changed non-vector memory identity")
+        ordered.append(row)
+    cursor = checkpoint["cursor"]
+    digest = _vector_digest(_digest(plan), ordered[:cursor], dimensions)
+    if digest != checkpoint["vectorDigest"]:
+        raise ValidationError("staged target vector receipt mismatch")
+    if settled:
+        digest = _vector_digest(digest, ordered[cursor:], dimensions)
+        if digest != pending["vectorDigest"]:
+            raise ValidationError("pending staged vector receipt mismatch")
+        cursor = pending["end"]
+        checkpoint.update(cursor=cursor, written=cursor, completed=cursor == len(rows),
+                          tableInitialized=True, vectorDigest=digest, pending=None)
+        return checkpoint, True
+    return checkpoint, False
+
+
+def staged_reembed_progress(plan, data_dir, agent_id, config, *, connect=None):
+    """Return verified progress without publishing a checkpoint or opening a provider."""
+    agent_id = safe_agent_id(agent_id)
+    data_dir = Path(data_dir).expanduser().absolute()
+    source, rows, metadata = _validated_snapshot(plan, data_dir, agent_id, config, connect)
+    _staging_source(plan, data_dir, agent_id, config)
+    target = _target_dir(source, agent_id, plan["planId"])
+    checkpoint, _ = _verified_cursor(target, plan, rows, metadata, connect)
+    pause = checkpoint["pause"] or {}
+    return {"cursor": checkpoint["cursor"], "cards": len(rows),
+            "completion": "staged" if checkpoint["completed"] else (
+                "in_progress" if _checkpoint_path(target).exists() else "planned"),
+            "pauseKind": pause.get("kind", ""), "retryAfterMs": pause.get("retryAfterMs", 0)}
 
 
 def _apply_staged_reembed_unlocked(
     plan: Mapping[str, Any], data_dir: Path, agent_id: str, config: Mapping[str, Any], *, batch_size: int = 100,
     connect: Callable[[str], Any] | None = None, backend_factory: Callable[[dict[str, Any], Path], Any] | None = None,
 ) -> dict[str, Any]:
-    """Write at most one resumable batch to the separate staged target table."""
-    agent_id = safe_agent_id(agent_id)
-    if batch_size < 1 or batch_size > 1000:
+    """Persist a checked provider prefix before surfacing a retryable interruption."""
+    if type(batch_size) is not int or not 1 <= batch_size <= 1000:
         raise ValidationError("batch_size must be between 1 and 1000")
     data_dir = Path(data_dir).expanduser().absolute()
     source, rows, metadata = _validated_snapshot(plan, data_dir, agent_id, config, connect)
-    target = _target_dir(source, agent_id, str(plan["planId"]))
-    checkpoint_file = _checkpoint_path(target)
-    existing_table_rows: int | None = None
-    if target.exists():
-        if target.is_symlink() or not target.is_dir() or target.resolve().parent != source.parent:
-            raise ValidationError("staged re-embedding target is unsafe")
-        checkpoint = _read_checkpoint(checkpoint_file)
-        if checkpoint.get("plan") != dict(plan):
-            raise ValidationError("staged target belongs to a different plan")
-        try:
-            existing_table_rows = _target_row_count(target, connect)
-        except Exception as error:
-            if checkpoint.get("tableInitialized") is True:
-                raise ValidationError("staged target table is unavailable") from error
-            logging.getLogger(__name__).debug("staged target has not been initialized: %s", type(error).__name__)
-            existing_table_rows = None
-    else:
-        target.mkdir(mode=0o700, parents=False)
-        checkpoint = {"plan": dict(plan), "cursor": 0, "completed": False, "written": 0, "tableInitialized": False}
-        _write_checkpoint(checkpoint_file, checkpoint)
-    cursor = int(checkpoint.get("cursor", 0))
-    if cursor < 0 or cursor > len(rows):
-        raise ValidationError("staged re-embedding checkpoint cursor is invalid")
-    if cursor == len(rows) and checkpoint.get("completed"):
-        _check_metadata(_connect(target, connect), metadata)
-        return {"completion": "staged", "active": False, "targetRoute": str(target), "cursor": cursor, "cards": len(rows)}
-    if cursor and existing_table_rows != cursor:
-        raise ValidationError("staged target/checkpoint mismatch; refusing duplicate batch")
-    if cursor == 0 and existing_table_rows not in {None, 0}:
-        raise ValidationError("staged target/checkpoint mismatch; refusing duplicate batch")
-    if backend_factory is None:
-        backend = EmbeddingBackend(dict(config["embedding"]), data_dir.parent, credential_home=config.get("hermesHome"))
-    else:
-        backend = backend_factory(dict(config["embedding"]), data_dir.parent)
-    batch = rows[cursor:cursor + batch_size]
-    cards: list[dict[str, Any]] = []
-    dimensions = int(plan["targetEmbedding"]["dimensions"])
+    _staging_source(plan, data_dir, agent_id, config)
+    target = _target_dir(source, agent_id, plan["planId"])
+    path = _checkpoint_path(target)
+    checkpoint, recovered = _verified_cursor(target, plan, rows, metadata, connect)
+    if not path.exists() or recovered:
+        target.mkdir(mode=0o700, exist_ok=True)
+        _write_checkpoint(path, checkpoint)
+    cursor = checkpoint["cursor"]
+    if checkpoint["completed"]:
+        return {"completion": "staged", "active": False, "targetRoute": str(target),
+                "cursor": cursor, "cards": len(rows), "batchWritten": 0}
+    dimensions = plan["targetEmbedding"]["dimensions"]
+    cards, pause, backend = [], None, None
     try:
-        if not rows:
-            # No rows exercise the encoder during a schema-only conversion.
-            _finite_vector(backend.embed("PLUR1BUS configuration probe"), dimensions)
-        for row in batch:
+        for row in rows[cursor:cursor + batch_size] or [None]:
+            if row is not None and row.get("status") == "deleted":
+                # Keep the row's lifecycle and width without sending forgotten
+                # plaintext to the newly selected provider.
+                cards.append({**row, "vector": [0.0] * dimensions})
+                continue
+            if backend is None:
+                if backend_factory is None:
+                    backend = EmbeddingBackend(dict(config["embedding"]), data_dir.parent,
+                                               credential_home=config.get("hermesHome"))
+                else:
+                    backend = backend_factory(dict(config["embedding"]), data_dir.parent)
+            if row is None:
+                _finite_vector(backend.embed("PLUR1BUS configuration probe"), dimensions)
+                continue
             content = str(row.get("content") or "").strip()
             if not content:
                 raise ValidationError("memory has no content to re-embed")
             embedding_text, _ = prepare_embedding_text(content, row.get("embeddingTextMode"))
             cards.append({**row, "vector": _finite_vector(backend.embed(embedding_text), dimensions)})
+    except Exception as error:
+        pause = _provider_pause(error)
+        if pause is None:
+            raise
     finally:
         close = getattr(backend, "close", None)
         if callable(close):
             close()
-    # Inference can take long enough for another process to alter the source.
-    # Revalidate the exact pinned snapshot before the first target mutation.
     _validate_plan(plan, data_dir, agent_id, config, connect)
-    database = _connect(target, connect)
-    _check_metadata(database, metadata, initialize=cursor == 0 and existing_table_rows is None)
-    if cursor == 0 and existing_table_rows is None:
-        source_table = _connect(source, connect).open_table("memories")
-        database.create_table("memories", data=_schema_preserving_data(cards, source_table, dimensions))
-    elif cards:
-        target_table = database.open_table("memories")
-        target_table.add(_schema_preserving_data(cards, target_table, dimensions))
-    checkpoint.update({"cursor": cursor + len(cards), "written": cursor + len(cards), "completed": cursor + len(cards) == len(rows), "tableInitialized": True})
-    _write_checkpoint(checkpoint_file, checkpoint)
-    return {"completion": "staged" if checkpoint["completed"] else "in_progress", "active": False, "targetRoute": str(target), "cursor": checkpoint["cursor"], "cards": len(rows), "batchWritten": len(cards)}
+    _staging_source(plan, data_dir, agent_id, config)
+    verified, _ = _verified_cursor(target, plan, rows, metadata, connect)
+    if verified != checkpoint:
+        raise ValidationError("staged checkpoint changed during inference")
+    checkpoint["pause"] = pause
+    if cards or not pause:
+        database = _connect(target, connect)
+        first = not checkpoint["tableInitialized"]
+        _check_metadata(database, metadata, initialize=first)
+        table = (_connect(source, connect) if first else database).open_table("memories")
+        data = _schema_preserving_data(cards, table, dimensions)
+        checkpoint["pending"] = {"end": cursor + len(cards),
+                                 "vectorDigest": _vector_digest(checkpoint["vectorDigest"], cards, dimensions)}
+        _write_checkpoint(path, checkpoint)
+        if first:
+            database.create_table("memories", data=data)
+        else:
+            table.add(data)
+        checkpoint, recovered = _verified_cursor(target, plan, rows, metadata, connect)
+        if not recovered:
+            raise ValidationError("staged batch did not settle")
+    _write_checkpoint(path, checkpoint)
+    if pause:
+        raise ReembedProviderPause(pause["kind"], checkpoint["cursor"], len(rows), pause["retryAfterMs"])
+    return {"completion": "staged" if checkpoint["completed"] else "in_progress", "active": False,
+            "targetRoute": str(target), "cursor": checkpoint["cursor"], "cards": len(rows),
+            "batchWritten": len(cards)}
 
 
 def apply_staged_reembed(
@@ -421,7 +632,7 @@ def apply_staged_reembed(
     if not _PLAN_ID_RE.fullmatch(plan_id):
         raise ValidationError("staged re-embedding plan id is invalid")
     source = _exact_source_route(Path(data_dir).expanduser().absolute(), safe_agent, config)
-    with _stage_lock(source, safe_agent, plan_id):
+    with writer_lock(data_dir), _stage_lock(source, safe_agent, plan_id):
         return _apply_staged_reembed_unlocked(
             plan, data_dir, safe_agent, config, batch_size=batch_size,
             connect=connect, backend_factory=backend_factory,
@@ -439,23 +650,10 @@ def validate_staged_reembed(
     if str(plan.get("agentId") or "") != agent_id:
         raise ValidationError("staged re-embedding plan does not match this agent")
     # Never call a target valid while its source pin cannot be verified live.
-    source, _, metadata = _validated_snapshot(plan, Path(data_dir).expanduser().absolute(), agent_id, config, connect)
-    plan_id = str(plan.get("planId") or "")
-    target = Path(str(plan.get("targetRoute") or "")).expanduser().absolute()
-    if target != _target_dir(source, agent_id, plan_id) or target.is_symlink() or not target.is_dir():
-        raise ValidationError("staged re-embedding target is unsafe")
-    checkpoint = _read_checkpoint(_checkpoint_path(target))
-    if checkpoint.get("plan") != dict(plan) or not checkpoint.get("completed"):
-        raise ValidationError("staged re-embedding is incomplete or belongs to another plan")
-    database = _connect(target, connect)
-    _check_metadata(database, metadata)
-    target_table = database.open_table("memories").to_arrow()
-    rows = [dict(row) for row in target_table.to_pylist()]
-    dimensions = int((plan.get("targetEmbedding") or {}).get("dimensions", 0))
-    if len(rows) != int(plan.get("sourceCards", -1)):
-        raise ValidationError("staged target row count differs from pinned source")
-    if not rows and getattr(target_table.schema.field("vector").type, "list_size", None) != dimensions:
-        raise ValidationError("staged empty table has the wrong vector schema")
-    for row in rows:
-        _finite_vector(row.get("vector"), dimensions)
-    return {"completion": "staged", "active": False, "validated": True, "targetRoute": str(target), "cards": len(rows)}
+    source, rows, metadata = _validated_snapshot(plan, Path(data_dir).expanduser().absolute(), agent_id, config, connect)
+    target = _target_dir(source, agent_id, plan["planId"])
+    checkpoint, recovered = _verified_cursor(target, plan, rows, metadata, connect)
+    if recovered or not checkpoint["completed"]:
+        raise ValidationError("staged re-embedding is incomplete, resume before activation")
+    return {"completion": "staged", "active": False, "validated": True,
+            "targetRoute": str(target), "cards": len(rows)}

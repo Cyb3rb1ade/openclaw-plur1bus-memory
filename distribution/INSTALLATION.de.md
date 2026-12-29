@@ -7,7 +7,7 @@ Einrichtungsassistenten. Bei älteren Assets startet man nach dem PKG noch
 `Install PLUR1BUS.command` in
 `/Applications/PLUR1BUS Installer`.
 
-Diese Anleitung beschreibt den Hermes-Installer **7.29.2-hermes.1**.
+Diese Anleitung beschreibt den Hermes-Installer **7.29.7-hermes.0**.
 
 ### Medien einrichten
 
@@ -427,6 +427,16 @@ Karte verdichtet Hermes den bisherigen Inhalt vor der Übernahme. Danach prüft
 es den verfügbaren Platz erneut. Beide Schritte werden gemeinsam erst nach
 erfolgreicher Prüfung der bisherigen und der neuen Inhalte gespeichert.
 Die nachträgliche Verdichtung entfällt.
+
+## Beim Update auf 7.29.7 für Hermes
+
+Wähle deine bisherigen Profile aus. Der Installer liefert Controls für Chatbefehle und private Freigaben mit. Schließe eine unterbrochene Wiederherstellung im alten v1-Format vor dem Update ab. Für eine noch nicht aktivierte v1-Umrechnung brauchst du einen neuen Plan. Bereits aktive Speicher bleiben lesbar. Das Update startet keine Umrechnung.
+
+1. Wähle das gewünschte Profil und öffne **PLUR1BUS → Einstellungen → Obsidian**. Prüfe vor dem Einschalten die Zustellung. Die Stufe „Lebendig“ kann Prüfungen für einen eingerichteten Arbeitsbereich still vorbereiten. Ein ausdrücklich aktivierter Zeitplan sieht normalerweise eine Ankündigung vor. Wähle „Still“, wenn du keine Nachricht möchtest. Automatische Übernahmen erfordern eine eigene Freigabe.
+2. Im bestätigten Privatchat kannst du `/plur1bus obsidian morning-review`, `/plur1bus review backlog` und `/plur1bus evening` verwenden. Die Tagespflege lässt offene Prüfungen standardmäßig nach sieben Tagen verfallen, auch wenn die Ordnerbeobachtung ausgeschaltet ist. Ohne eingerichtete Jobs nutze die manuellen Befehle.
+3. Unter **Modelle & Speicher → Provider-Einstellungen öffnen** in Hermes Desktop siehst du Ziel, Profil und Platzbedarf. Beende konkurrierende Dienste nach dem Hinweis im Fenster. Sichere und prüfe den umgerechneten Textspeicher vor der Aktivierung. Für unterbrochene Medienläufe wähle **Medien → Umrechnung fortsetzen**. Beim Verwerfen einer unfertigen Umrechnung entfallen nur die Zwischenergebnisse dieses Laufs.
+
+Der [Funktionsabgleich](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/blob/codex/hermes-distribution-7297/docs/audits/hermes-7.29.7-coverage.md) beschreibt die Besonderheiten der Hermes-Version.
 
 ## Beim Update auf Hermes 7.29.2
 

@@ -10,20 +10,10 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 
-_EMOTIONS = {
-    "joy": {"glad", "great", "happy", "love", "freue", "super", "danke", "wunderbar"},
-    "sadness": {"sad", "sorry", "traurig", "schade", "verlust", "leider"},
-    "anger": {"angry", "hate", "wut", "sauer", "nervt", "ärger"},
-    "fear": {"afraid", "fear", "anxious", "angst", "sorge", "unsicher"},
-    "surprise": {"surprised", "unexpected", "überrascht", "unerwartet", "wow"},
-}
-_POSITIVE = _EMOTIONS["joy"] | {"good", "yes", "richtig", "gut", "gelungen"}
-_NEGATIVE = (
-    _EMOTIONS["sadness"]
-    | _EMOTIONS["anger"]
-    | _EMOTIONS["fear"]
-    | {"bad", "wrong", "falsch", "kaputt", "problem", "fehler"}
-)
+from .emotion_evidence import local_emotion, neutral, normalized_assessment
+from .experience import selection
+
+
 _NEGATIONS = {"not", "never", "no", "nicht", "nie", "kein", "keine", "keinen"}
 _STOP = {
     "aber", "auch", "das", "der", "die", "ein", "eine", "for", "ist", "mit",
@@ -80,7 +70,6 @@ _WEEKDAYS = {
     "samstag": 5,
     "sonntag": 6,
 }
-_MONTH_NAME = r"[a-zäöüß]+"
 _DURATION_PHRASES = re.compile(
     r"\b(?:bis\s+(?:heute|jetzt|dato)|until\s+(?:today|now)|"
     r"up\s+to\s+(?:today|now)|so\s+far|to\s+date)\b"
@@ -88,21 +77,6 @@ _DURATION_PHRASES = re.compile(
     r"um\b|\d|evening|noon|afternoon|morning|night|at\b))",
     re.I,
 )
-
-
-def _normalize_classifier_result(value: Any) -> dict[str, Any] | None:
-    """Validate a local classifier result before it influences persistent state."""
-    if not isinstance(value, dict):
-        return None
-    dominant = str(value.get("dominant") or "").lower()
-    valence = str(value.get("valence") or "").lower()
-    if not dominant or valence not in {"positive", "negative", "neutral"}:
-        return None
-    try:
-        intensity = max(0.0, min(1.0, float(value.get("intensity"))))
-    except (TypeError, ValueError):
-        return None
-    return {"dominant": dominant, "intensity": round(intensity, 4), "valence": valence}
 
 
 def _local_t2_classifier(config: dict[str, Any]) -> tuple[Callable[[str], dict[str, Any]] | None, str]:
@@ -179,27 +153,13 @@ def _tokens(text: str) -> list[str]:
 def analyze_text(text: str, *, now: datetime | None = None) -> dict[str, Any]:
     """Return emotion, quality, temporal, and intent signals without an LLM call."""
     words = _tokens(text)
-    counts = {
-        emotion: sum(1 for word in words if word in lexicon)
-        for emotion, lexicon in _EMOTIONS.items()
-    }
-    dominant = max(counts, key=counts.get) if any(counts.values()) else "neutral"
-    emotional_hits = sum(counts.values())
-    intensity = min(1.0, emotional_hits / max(2.0, len(words) * 0.12))
-    positive = sum(1 for word in words if word in _POSITIVE)
-    negative = sum(1 for word in words if word in _NEGATIVE)
-    valence = "positive" if positive > negative else "negative" if negative > positive else "neutral"
     temporal = parse_temporal_hints(text, now=now)
     has_subject = bool(re.search(r"\b(ich|i|we|wir|er|sie|they|he|she|bernd)\b", text, re.I))
     has_predicate = bool(re.search(r"\b(ist|sind|war|hat|will|is|are|was|has|wants?)\b", text, re.I))
     specificity = min(1.0, (len(set(words)) / 18.0) + (0.2 if temporal else 0.0))
     fact_quality = round(min(1.0, specificity + (0.15 if has_subject and has_predicate else 0.0)), 4)
     return {
-        "emotion": {
-            "dominant": dominant,
-            "intensity": round(intensity, 4),
-            "valence": valence,
-        },
+        "emotion": local_emotion(text),
         "factQuality": fact_quality,
         "temporal": temporal,
         "question": "?" in str(text),
@@ -220,7 +180,7 @@ def analyze_text_tiered(
 ) -> dict[str, Any]:
     """Route emotion analysis through T1/T2/T3 with explicit fail-soft metadata."""
     result = analyze_text(text, now=now)
-    emotion_config = dict(config.get("emotion") or {})
+    emotion_config = config.get("emotion") if isinstance(config.get("emotion"), dict) else {}
     requested = str(emotion_config.get("tier") or "auto").lower()
     if requested not in {"auto", "t1", "t2", "t3"}:
         requested = "auto"
@@ -237,7 +197,7 @@ def analyze_text_tiered(
             t2_reason = "injected"
         if classifier is not None:
             try:
-                classified = _normalize_classifier_result(classifier(text))
+                classified = normalized_assessment(classifier(text))
             except (RuntimeError, TypeError, ValueError):
                 classified = None
                 t2_reason = "classifier-error"
@@ -247,51 +207,26 @@ def analyze_text_tiered(
                 t2_reason = "invalid-classifier-result"
         if result["emotion"]["tierUsed"] != "t2":
             result["emotion"]["fallback"] = f"t2-{t2_reason}-to-t1"
-    should_use_t3 = requested == "t3" or (
-        requested == "auto"
-        and (emotion_config.get("t3") or {}).get("enabled") is True
-        and result["emotion"]["intensity"] < float(
-            (emotion_config.get("t3") or {}).get(
-                "escalationConfidence", 0.85
-            )
-        )
-    )
-    if not should_use_t3 or (emotion_config.get("t3") or {}).get("enabled") is False:
+    t3 = emotion_config.get("t3", {})
+    if not isinstance(t3, dict) or t3.get("enabled") is False or requested not in ("auto", "t3"):
         return result
-    if decision is not None and decision.uses_emotion():
-        from .emotion_decision import assess_emotion
-        assessment = assess_emotion(decision, text)
-        if assessment is None:
-            result["emotion"]["fallback"] = f"t3-unavailable-to-{result['emotion']['tierUsed']}"
-        else:
-            result["emotion"].pop("fallback", None)
-            result["emotion"].update({**assessment, "tierUsed": "t3"})
+    if requested == "auto":
+        threshold = t3.get("escalationConfidence", .85)
+        if (t3.get("enabled") is not True or type(threshold) not in (float, int)
+                or not 0 <= threshold <= 1 or result["emotion"]["intensity"] >= threshold):
+            return result
+    level, _ = selection(config, str(config.get("agentId") or "default"))
+    if level in ("aware", "accurate"):
         return result
-    if complete_json is None:
-        result["emotion"]["fallback"] = f"t3-unavailable-to-{result['emotion']['tierUsed']}"
-        return result
-    try:
-        classified = complete_json(
-            "emotion-classification",
-            (
-                "Classify emotion as JSON with dominant, intensity 0..1, "
-                "and valence positive|negative|neutral."
-            ),
-            text,
-        )
-        dominant = str(classified.get("dominant") or "neutral")
-        intensity = max(0.0, min(1.0, float(classified.get("intensity") or 0)))
-        valence = str(classified.get("valence") or "neutral")
-        if valence not in {"positive", "negative", "neutral"}:
-            raise ValueError("invalid valence")
-        result["emotion"].update({
-            "dominant": dominant,
-            "intensity": round(intensity, 4),
-            "valence": valence,
-            "tierUsed": "t3",
-        })
-    except (RuntimeError, TypeError, ValueError) as error:
-        result["emotion"]["fallback"] = f"t3-{type(error).__name__}-to-{result['emotion']['tierUsed']}"
+    from .emotion_decision import classify_t3
+    assessment, reason = classify_t3(text, t3, complete_json, decision)
+    if assessment is None:
+        if reason == "not-attributable":
+            result["emotion"].update(neutral())
+        result["emotion"]["fallback"] = f"t3-{reason}-to-{result['emotion']['tierUsed']}"
+    else:
+        result["emotion"].pop("fallback", None)
+        result["emotion"].update({**assessment, "tierUsed": "t3"})
     return result
 
 
@@ -323,13 +258,11 @@ def parse_temporal_range(
     text: str,
     *,
     now: datetime | None = None,
+    timezone_name="UTC",
 ) -> dict[str, str] | None:
-    """Resolve bounded, recall-only UTC ranges from common German/English phrases."""
+    """Convert a local recall period to half-open UTC instants, independent of claim validity."""
+    from .recall_calendar import calendar_range
     reference = now or datetime.now(timezone.utc)
-    if reference.tzinfo is None:
-        reference = reference.replace(tzinfo=timezone.utc)
-    else:
-        reference = reference.astimezone(timezone.utc)
     value = str(text or "")
 
     # Event-reference anchors need a second recall to resolve their event.
@@ -343,163 +276,7 @@ def parse_temporal_range(
     # resolve. Explicit same-day deadlines intentionally remain untouched.
     value = _DURATION_PHRASES.sub(" ", value)
 
-    today = reference.replace(hour=0, minute=0, second=0, microsecond=0)
-    today_match = re.search(r"\b(?:heute|today)\b", value, re.I)
-    if today_match:
-        return {
-            "start": today.isoformat(),
-            "end": reference.isoformat(),
-            "source": today_match.group(0),
-        }
-
-    yesterday = re.search(r"\b(?:gestern|yesterday)\b", value, re.I)
-    if yesterday:
-        start = today - timedelta(days=1)
-        return {
-            "start": start.isoformat(),
-            "end": today.isoformat(),
-            "source": yesterday.group(0),
-        }
-
-    days_match = re.search(
-        r"\b(?:vor|ago)\s*(\d{1,4})\s*(?:tagen?|days?)\b"
-        r"|\b(\d{1,4})\s*(?:tagen?|days?)\s*(?:zuvor|ago)\b",
-        value,
-        re.I,
-    )
-    if days_match:
-        days = int(days_match.group(1) or days_match.group(2))
-        if 0 < days < 10_000:
-            start = (reference - timedelta(days=days)).replace(
-                hour=0, minute=0, second=0, microsecond=0
-            )
-            return {
-                "start": start.isoformat(),
-                "end": (start + timedelta(days=1)).isoformat(),
-                "source": days_match.group(0),
-            }
-
-    hours_match = re.search(
-        r"\bvor\s*(\d{1,4})\s*stunden\b|\b(\d{1,4})\s*hours?\s*ago\b",
-        value,
-        re.I,
-    )
-    if hours_match:
-        hours = int(hours_match.group(1) or hours_match.group(2))
-        if 0 < hours < 10_000:
-            return {
-                "start": (reference - timedelta(hours=hours)).isoformat(),
-                "end": reference.isoformat(),
-                "source": hours_match.group(0),
-            }
-
-    last_week = re.search(r"\b(?:letzte\s+woche|last\s+week)\b", value, re.I)
-    if last_week:
-        return {
-            "start": (reference - timedelta(days=7)).isoformat(),
-            "end": reference.isoformat(),
-            "source": last_week.group(0),
-        }
-
-    if re.search(r"\b(letzten monat|last month)\b", value, re.I):
-        current_month = reference.replace(
-            day=1, hour=0, minute=0, second=0, microsecond=0
-        )
-        previous_day = current_month - timedelta(days=1)
-        start = previous_day.replace(day=1)
-        return {
-            "start": start.isoformat(),
-            "end": current_month.isoformat(),
-            "source": "last-month",
-        }
-
-    quarter = re.search(r"\bq([1-4])\s*(20\d{2})\b", value, re.I)
-    if quarter:
-        number = int(quarter.group(1))
-        year = int(quarter.group(2))
-        start_month = (number - 1) * 3 + 1
-        start = datetime(year, start_month, 1, tzinfo=timezone.utc)
-        if number == 4:
-            end = datetime(year + 1, 1, 1, tzinfo=timezone.utc)
-        else:
-            end = datetime(year, start_month + 3, 1, tzinfo=timezone.utc)
-        return {
-            "start": start.isoformat(),
-            "end": end.isoformat(),
-            "source": quarter.group(0),
-        }
-
-    month_year = re.search(
-        rf"\b(?:im\s+({_MONTH_NAME})|in\s+({_MONTH_NAME}))\s+(\d{{4}})\b",
-        value,
-        re.I,
-    )
-    if month_year:
-        month_name = (month_year.group(1) or month_year.group(2)).casefold()
-        year = int(month_year.group(3))
-        month = _DE_MONTHS.get(month_name, _EN_MONTHS.get(month_name))
-        if month is not None and 1970 <= year < 3000:
-            start = datetime(year, month, 1, tzinfo=timezone.utc)
-            end = datetime(year + 1, 1, 1, tzinfo=timezone.utc) if month == 12 else datetime(
-                year, month + 1, 1, tzinfo=timezone.utc
-            )
-            return {
-                "start": start.isoformat(),
-                "end": end.isoformat(),
-                "source": month_year.group(0),
-            }
-
-    month_only = re.search(
-        rf"\b(?:im\s+({_MONTH_NAME})|in\s+({_MONTH_NAME}))\b", value, re.I
-    )
-    if month_only:
-        month_name = (month_only.group(1) or month_only.group(2)).casefold()
-        month = _DE_MONTHS.get(month_name, _EN_MONTHS.get(month_name))
-        if month is not None:
-            if month > reference.month:
-                return None
-            start = datetime(reference.year, month, 1, tzinfo=timezone.utc)
-            if month == reference.month:
-                if start >= reference:
-                    return None
-                end = reference
-            elif month == 12:
-                end = datetime(reference.year + 1, 1, 1, tzinfo=timezone.utc)
-            else:
-                end = datetime(reference.year, month + 1, 1, tzinfo=timezone.utc)
-            return {
-                "start": start.isoformat(),
-                "end": end.isoformat(),
-                "source": month_only.group(0),
-            }
-
-    weekday = re.search(
-        r"\b(?:am\s+([a-zäöüß]+)|on\s+([a-z]+))\b", value, re.I
-    )
-    if weekday:
-        name = (weekday.group(1) or weekday.group(2)).casefold()
-        target = _WEEKDAYS.get(name)
-        if target is not None:
-            days_back = (reference.weekday() - target) % 7 or 7
-            start = (today - timedelta(days=days_back))
-            return {
-                "start": start.isoformat(),
-                "end": (start + timedelta(days=1)).isoformat(),
-                "source": weekday.group(0),
-            }
-
-    year_match = re.search(r"\b(\d{4})\b", value)
-    if year_match:
-        year = int(year_match.group(1))
-        if 1970 <= year < 3000:
-            start = datetime(year, 1, 1, tzinfo=timezone.utc)
-            end = datetime(year + 1, 1, 1, tzinfo=timezone.utc)
-            return {
-                "start": start.isoformat(),
-                "end": end.isoformat(),
-                "source": year_match.group(0),
-            }
-    return None
+    return calendar_range(value, reference, timezone_name, {**_DE_MONTHS, **_EN_MONTHS}, _WEEKDAYS)
 
 
 def extract_open_threads(text: str, *, limit: int = 5) -> list[str]:
@@ -512,6 +289,7 @@ def extract_open_threads(text: str, *, limit: int = 5) -> list[str]:
         if (
             candidate.endswith("?")
             or re.match(r"^(?:correction|korrektur)\s*:", candidate, re.I)
+            or re.match(r"^(?:(?:bitte\s+)?korrigier(?:e|en)?|ich\s+korrigiere)\b", candidate, re.I)
             or re.search(r"\b(todo|offen|später|later|noch machen|muss noch|will do)\b", candidate, re.I)
         ):
             threads.append(candidate[:500])

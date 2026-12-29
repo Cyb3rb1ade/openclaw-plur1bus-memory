@@ -39,6 +39,12 @@ def numeric(value, default, low, high):
     return default
 
 
+def reminder_detection_enabled(config):
+    """Local parsing defaults on. A safe profile or an explicit opt-out takes precedence."""
+    reminders = config.get("reminders", {})
+    return isinstance(reminders, dict) and reminders.get("autoExtract", config.get("setupProfile") != "safe") is True
+
+
 def _options(config, use):
     """Explicit providers win wholesale. Never promote an old chunking key to recall."""
     model = _block(config.get("decisionModel"))
@@ -47,6 +53,10 @@ def _options(config, use):
     custom = _block(model.get("custom"))
     choice = model.get("provider")
     if "provider" in model:
+        if choice == "custom" and not custom.get("baseUrl") and jev.get("baseUrl"):
+            # An explicit custom selection reuses the intact legacy route. Its
+            # credentials never move to a different target or into UI state.
+            return choice, jev, "reminders"
         return choice, custom, "decisionModel"
     if config.get("decisionModel") is False:
         return "off", {}, "decisionModel"

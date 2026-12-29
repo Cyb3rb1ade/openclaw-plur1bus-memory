@@ -81,7 +81,11 @@ def review_question(runtime, identity, *, text="", reply_to_id="", reply_to_body
                 raise Unavailable()
             if answer:
                 yes, ref = answer
-                ticket = store.redeem(who.route, "question", ref)
+                ticket = store.redeem(who.route, "question", ref, reply_to_id=reply_to_id)
+                if ticket["verb"].startswith("morning:"):
+                    from . import morning_review
+                    return {**morning_review.answer(store, who, ticket, yes=yes, reply_to_id=reply_to_id),
+                            "handled": True}
                 row = store.get(who.scope, ticket["proposal"])
                 if not who.permits(row) or not who.delivery_enabled(row["kind"]):
                     raise Unavailable()
@@ -107,6 +111,10 @@ def review_question(runtime, identity, *, text="", reply_to_id="", reply_to_body
                     continue
                 store.db.execute("UPDATE reviews SET sent=1 WHERE id=?", (row["id"],))
                 return card
+            if who.address[0] == "discord" and (review_id == "morning" or (
+                    review_id is None and not telegram_available)):
+                from . import morning_review
+                return morning_review.delivery(store, who)
     except Exception as error:
         _reported(error)
         if who and answer:

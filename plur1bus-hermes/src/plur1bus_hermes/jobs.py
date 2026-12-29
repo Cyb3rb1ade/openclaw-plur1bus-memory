@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .runtime import Plur1busRuntime
+from .generation import _atomic_json
 from .feature_profiles import parity_feature_enabled
 from .experience import ExperienceGate
 from .fts_index_maintenance import (
@@ -33,16 +34,6 @@ from .validation import resolve_inside
 
 def _utcnow() -> str:
     return datetime.now(timezone.utc).isoformat()
-
-
-def _atomic_json(path: Path, value: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(
-        json.dumps(value, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    os.replace(temporary, path)
 
 
 def _owner_state_dir(
@@ -295,6 +286,84 @@ def _stage_owner_partitions(domain, table, partitions, result):
     return result
 
 
+def _run_review_jobs(runtime, mode, config, agent_id, data_dir):
+    """Apply the two private schedules independently of the vault watcher and vector table."""
+    if not config.get("_hermesProfile") or not _routes_to(config, agent_id):
+        return {}
+    if _agent_profile_config(config, agent_id, data_dir) is not config:
+        return {}
+    from .morning_review import expire_bundles, run_scheduled_reviews
+
+    results = {}
+    for name, cadence, run in (("reviewExpiry", "daily", expire_bundles),
+                               ("scheduledReviews", "hourly", run_scheduled_reviews)):
+        if mode not in {cadence, "all"}:
+            continue
+        try:
+            results[name] = run(runtime)
+        except Exception as error:
+            logging.getLogger(__name__).warning("Review maintenance %s failed (%s)", name, type(error).__name__)
+            results[name] = {"complete": False, "reason": "review-maintenance-failed"}
+    return results
+
+
+def _run_turn_jobs(runtime, config, agent_id, state_dir, *, scope, scope_type, scheduled_private, journal_only=False):
+    """Run only opted-in conversation work, even before the first memory card."""
+    from .dream_calendar import scoped_calendar_jobs
+    from .dream_records import route
+    from .generation import _reject_symlink_components
+
+    domain = getattr(runtime, "_domain", None)
+    episodes, light = config.get("episodes"), config.get("lightDream")
+    enabled = (isinstance(episodes, dict) and episodes.get("llmNarrative") is True
+               or isinstance(light, dict) and light.get("enabled") is True)
+    if journal_only and not (scheduled_private and enabled and getattr(domain, "agent_id", None) == agent_id):
+        return {}
+    experience = getattr(runtime, "experience", None) or ExperienceGate(config, agent_id)
+    if not experience.at_least("active"):
+        return {} if journal_only else {"lightDream": {"skipped": True, "reason": "experience-level"}}
+
+    owners = {}
+    if scheduled_private and enabled and getattr(domain, "agent_id", None) == agent_id:
+        if (not _routes_to(config, agent_id)
+                or _agent_profile_config(config, agent_id, domain.data_dir) is not config):
+            return {}
+        path = domain.neo_dir / "turn-journal.jsonl"
+        try:
+            _reject_symlink_components(domain.data_dir, path, message="unsafe episode journal")
+            if journal_only and not path.is_file():
+                return {}
+            owner = _scheduled_telegram_owner(config, agent_id)
+            if owner:
+                # A chat with only short turns has no card from which to
+                # rediscover its route. Require the same proof as a card,
+                # plus the profile and topic stamped at capture.
+                for row in domain._read_jsonl(path):
+                    cognition = row.get("cognition")
+                    if (row.get("role") == "user" and isinstance(cognition, dict)
+                            and cognition.get("route") == route(config)):
+                        binding = _owner_binding(domain, row, owner)
+                        if binding:
+                            owners[binding] = None
+        except Exception as error:
+            logging.getLogger(__name__).warning("Turn job discovery failed (%s)", type(error).__name__)
+            return {"turnJobs": {"complete": False, "reason": "journal-unavailable"}}
+
+    gate = JobRateGate(state_dir / "job-rate-limits.json")
+    options = {"config": config, "scope": scope, "owners": owners.keys}
+    result = {}
+    if callable(getattr(domain, "run_episode_narratives", None)):
+        result["episodeNarratives"] = scoped_calendar_jobs(
+            gate, "episode-narratives", domain.run_episode_narratives, **options,
+        )
+    result["lightDream"] = (
+        scoped_calendar_jobs(gate, "light-dream", domain.run_light_dream, **options)
+        if scope_type in {"agent-private", "user"} and callable(getattr(domain, "run_light_dream", None))
+        else {"skipped": True, "reason": "agent-private-only-or-unavailable"}
+    )
+    return result
+
+
 def run_jobs(
     data_dir: Path,
     config: dict[str, Any],
@@ -361,8 +430,22 @@ def run_jobs(
             agent_id,
             runtime_scope,
         )
+        reviews = _run_review_jobs(runtime, mode, config, agent_id, data_dir) if scheduled_private else {}
         table, _ = runtime._table(create=False)
-        if table is None:
+        if table is None and mode in {"daily", "all"}:
+            reviews.update(_run_turn_jobs(
+                runtime, config, agent_id, state_dir, scope={}, scope_type=scope_type,
+                scheduled_private=scheduled_private, journal_only=True,
+            ))
+            if scheduled_private:
+                from .table_maintenance import scheduled_compaction
+                reviews.update(scheduled_compaction(runtime, JobRateGate(state_dir / "job-rate-limits.json")))
+        if table is None and reviews:
+            failed = any(isinstance(v, dict) and v.get("complete") is False for v in reviews.values())
+            report = {"status": "partial" if failed else "completed", "agentId": agent_id, "mode": mode,
+                      "completedAt": _utcnow(), "results": {**reviews, "memory": {
+                          "skipped": True, "reason": "memory-table-unavailable"}}}
+        elif table is None:
             report = {
                 "status": "skipped",
                 "reason": "memory-table-unavailable",
@@ -374,7 +457,7 @@ def run_jobs(
             domain = runtime._domain
             experience = getattr(runtime, "experience", None) or ExperienceGate(config, agent_id)
             gate = JobRateGate(state_dir / "job-rate-limits.json")
-            results: dict[str, Any] = {}
+            results: dict[str, Any] = dict(reviews)
 
             scope_kwargs = {}
             if acl_bindings is not None:
@@ -484,9 +567,11 @@ def run_jobs(
 
             # Retain the native one-hour cadence while sharing one gate across
             # hourly, daily and all entry points.  "all" must never decay twice.
-            results["dynamics"] = gate.run(
-                "dynamics", 3_600, lambda: card_call(domain.run_dynamics)
-            )
+            partition = getattr(domain, "_dynamics_partition", None)
+            suffix = partition(own_cards or domain._scope_selector(**scope_kwargs)) if callable(partition) else ""
+            # The default scheduled owner already has a dedicated state directory.
+            key = "dynamics" if suffix == "-own" else "dynamics" + suffix
+            results["dynamics"] = gate.run(key, 3_600, lambda: card_call(domain.run_dynamics))
             if mode in {"hourly", "all"}:
                 repair = getattr(domain, "classify_recent_criticals", None)
                 if callable(repair):
@@ -498,9 +583,16 @@ def run_jobs(
                     if experience.at_least("active")
                     else {"skipped": True, "reason": "experience-level"}
                 )
-                if (config.get("obsidianBridge") or {}).get("watch") is True:
+                bridge = config.get("obsidianBridge") or {}
+                if bridge.get("watch") is True:
                     from .obsidian_sync import watch_obsidian
-                    results["obsidianWatch"] = gate.run("obsidian-watch", 3600, lambda: watch_obsidian(runtime))
+                    # An installer may run one root config for several agents.
+                    # It cannot grant another profile's automatic review policy.
+                    if (scheduled_private and bridge.get("autoApplyLowRisk") is True
+                            and config.get("_hermesProfile") and profile is not config):
+                        results["obsidianWatch"] = {"skipped": True, "imported": 0, "reason": "profile-mismatch"}
+                    else:
+                        results["obsidianWatch"] = gate.run("obsidian-watch", 3600, lambda: watch_obsidian(runtime))
                 results["proactiveCheck"] = (
                     gate.run("proactive-check", 1_800, domain.proactive_check)
                     if scope_type == "agent-private"
@@ -526,12 +618,14 @@ def run_jobs(
                     "reminders": reminders,
                 })
             if mode in {"daily", "all"}:
+                from .dream_calendar import scoped_calendar_jobs
+                dream_scope = {"config": config, "scope": scope_kwargs, "owners": owner_partitions}
                 if callable(getattr(domain, "workspace_review", None)):
                     results["workspaceReview"] = scoped_call(domain.workspace_review)
-                if experience.at_least("active") and callable(getattr(domain, "run_episode_narratives", None)):
-                    results["episodeNarratives"] = gate.run(
-                        "episode-narratives", 86_400, lambda: scoped_call(domain.run_episode_narratives)
-                    )
+                results.update(_run_turn_jobs(
+                    runtime, config, agent_id, state_dir, scope=scope_kwargs, scope_type=scope_type,
+                    scheduled_private=scheduled_private,
+                ))
                 results["metaReflection"] = (
                     gate.run("meta-reflection", 604_800, lambda: domain.run_meta_reflection(**own_scope))
                     if scope_type == "agent-private"
@@ -545,12 +639,6 @@ def run_jobs(
                              lambda: domain.run_llm_meta_reflection(**own_scope))
                     if scope_type == "agent-private" and experience.enabled("metaCognition")
                     and callable(getattr(domain, "run_llm_meta_reflection", None))
-                    else {"skipped": True, "reason": "agent-private-only-or-unavailable"}
-                )
-                results["lightDream"] = (
-                    gate.run("light-dream", 86_400, lambda: scoped_call(domain.run_light_dream))
-                    if scope_type in {"agent-private", "user"} and experience.at_least("active")
-                    and callable(getattr(domain, "run_light_dream", None))
                     else {"skipped": True, "reason": "agent-private-only-or-unavailable"}
                 )
                 results["knowledgeProposals"] = (
@@ -572,7 +660,10 @@ def run_jobs(
                         "gc", 86_400, expire_cards
                     )
                 results["dreaming"] = (
-                    gate.run("rem-dream", 604_800, lambda: scoped_call(domain.run_dreaming, table))
+                    scoped_calendar_jobs(
+                        gate, "rem-dream", getattr(domain, "run_scheduled_dreaming", None) or domain.run_dreaming,
+                        table, weekly=True, **dream_scope,
+                    )
                     if experience.at_least("active")
                     else {"skipped": True, "reason": "experience-level"}
                 )
@@ -604,17 +695,9 @@ def run_jobs(
                         else {"skipped": True, "reason": "agent-private-only"}
                     )
             if mode in {"daily", "all"} and scheduled_private:
-                from .table_maintenance import TABLES, compact_table
-                maintenance = config.get("maintenance")
-                options = maintenance.get("compaction") if isinstance(maintenance, dict) else None
-                if isinstance(options, dict) and options.get("enabled") is True:
-                    # Last, so the other jobs' new fragments are merged as well. Each
-                    # table has its own gate: a failing one never repeats the other.
-                    results["tableCompaction"] = {
-                        name: gate.run(f"table-compaction-{name}", 72_000, lambda name=name: compact_table(runtime, name))
-                        for name in TABLES}
-                    if any(item.get("complete") is False for item in results["tableCompaction"].values()):
-                        results["tableCompaction"]["complete"] = False
+                # Last, so writes from this very pass count toward the physical thresholds.
+                from .table_maintenance import scheduled_compaction
+                results.update(scheduled_compaction(runtime, gate))
             incomplete = any(
                 isinstance(result, dict) and result.get("complete") is False
                 for result in results.values()

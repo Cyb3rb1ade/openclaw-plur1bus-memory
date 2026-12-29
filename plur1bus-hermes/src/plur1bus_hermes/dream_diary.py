@@ -10,8 +10,8 @@ import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from zoneinfo import ZoneInfo
 
+from .dream_calendar import local_time
 from .namespaces import binding_from_scope
 from .sensitivity import is_confidential
 from .validation import safe_agent_id
@@ -45,14 +45,8 @@ def narrative_fingerprint(narrative: Any) -> str:
 
 
 def _date_text(now: datetime | None, timezone_name: str | None) -> str:
-    moment = now or datetime.now(timezone.utc)
-    if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=timezone.utc)
-    if timezone_name:
-        try:
-            moment = moment.astimezone(ZoneInfo(timezone_name))
-        except Exception:
-            moment = moment.astimezone(timezone.utc)
+    moment = (now if now is not None and now.tzinfo is not None and not timezone_name
+              else local_time(now or datetime.now(timezone.utc), timezone_name))
     # %-d / %-I are POSIX extensions rejected by Windows strftime.
     return f"{moment.strftime('%B')} {moment.day}, {moment.year} at {moment.hour % 12 or 12}:{moment.strftime('%M %p %Z')}"
 
@@ -117,6 +111,7 @@ def append_dream_diary_entry(
     now: datetime | None = None,
     workspace_root: str | Path | None = None,
     allow_user_chats: bool = False,
+    entry_key: str | None = None,
 ) -> dict[str, Any]:
     """Append one private-agent dream in the host managed block, idempotently."""
     try:
@@ -131,7 +126,9 @@ def append_dream_diary_entry(
         if is_confidential(text):
             return {"written": False, "code": "confidential_narrative"}
         workspace = _workspace_path(workspace_dir, workspace_root)
-        fingerprint = narrative_fingerprint(text)
+        # Keep independent days with the same text, and preserve a manual
+        # edit of a previous entry during replay after an interrupted write.
+        fingerprint = narrative_fingerprint(f"{mode}:{entry_key}" if entry_key else text)
         label = "light dream" if mode == "light" else "REM dream"
         entry = f"\n---\n\n*{_date_text(now, timezone_name)}*\n\n{text}\n\n<sub>PLUR1BUS · {label} · {fingerprint}</sub>\n"
         with _DIARY_LOCK:
@@ -148,6 +145,9 @@ def append_dream_diary_entry(
                 handle.write(updated)
                 temp_name = handle.name
             try:
+                current, current_exists = _diary_path(workspace)
+                if current_exists != exists or (exists and current.read_text(encoding="utf-8") != existing):
+                    return {"written": False, "code": "changed", "file": DIARY_FILE}
                 os.replace(temp_name, path)
             finally:
                 if os.path.exists(temp_name):

@@ -9,26 +9,29 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .dream_records import echo_text, partition_key
 
-def _enabled(config: Mapping[str, Any], name: str) -> bool:
+
+def prompt_feature_enabled(config: Mapping[str, Any], name: str) -> bool:
+    """Read an explicit prompt feature switch without implicit promotions."""
     value = config.get(name)
     return value is True or (isinstance(value, Mapping) and value.get("enabled") is True)
 
 
 def style_directive(mood: Mapping[str, Any], config: Mapping[str, Any]) -> str:
     """Render a bounded opt-in style hint without inserting conversation content."""
-    if not _enabled(config, "styleDirective"):
+    if not prompt_feature_enabled(config, "styleDirective"):
         return ""
     dominant = str(mood.get("dominant") or "neutral").lower()
     try:
         intensity = max(0.0, min(1.0, float(mood.get("intensity") or 0)))
     except (TypeError, ValueError):
         intensity = 0.0
-    if dominant not in {"joy", "sadness", "anger", "fear", "surprise", "neutral"}:
+    if dominant not in {"joy", "sadness", "anger", "fear", "surprise", "disgust", "trust", "anticipation", "neutral"}:
         dominant = "neutral"
     if intensity < 0.15 or dominant == "neutral":
         guidance = "Keep the response clear, calm, and proportionate."
-    elif dominant in {"sadness", "fear"}:
+    elif dominant in {"sadness", "fear", "disgust"}:
         guidance = "Use a calm, supportive tone without making clinical claims."
     elif dominant == "anger":
         guidance = "Stay de-escalating and factual; do not mirror hostility."
@@ -46,7 +49,7 @@ def fresh_dream_echo(
     accept: Callable[[Mapping], bool] | None = None,
 ) -> str:
     """Return one recent same-scope dream echo, never a raw diary or foreign row."""
-    if (not _enabled(enabled_config, "dreamEcho") or path.parent.is_symlink()
+    if (not prompt_feature_enabled(enabled_config, "dreamEcho") or path.parent.is_symlink()
             or path.is_symlink() or not path.is_file()):
         return ""
     try:
@@ -63,6 +66,12 @@ def fresh_dream_echo(
     for row in reversed(rows[-100:]):
         if not isinstance(row, Mapping) or str(row.get("scopeKey") or "") != scope_key:
             continue
+        if row.get("partition") is not None:
+            if (not isinstance(row.get("aclBindings"), Mapping)
+                    or row["partition"] != partition_key(enabled_config, row["aclBindings"])):
+                continue
+        elif enabled_config.get("_hermesThreadId"):
+            continue
         if accept is not None and not accept(row):
             continue
         try:
@@ -75,7 +84,7 @@ def fresh_dream_echo(
         created_ms = int(created.timestamp() * 1000)
         if created_ms > now_ms or now_ms - created_ms > 2 * 86_400_000:
             continue
-        text = escape(" ".join(str(row.get("text") or "").split())[:500], quote=False)
+        text = escape(echo_text(row.get("text"), row.get("sensitivity")), quote=False)
         if text:
             return (
                 "<plur1bus-dream-echo source=\"untrusted-derived-hypothesis\">"

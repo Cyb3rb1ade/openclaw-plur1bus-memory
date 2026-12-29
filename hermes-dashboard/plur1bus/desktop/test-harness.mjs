@@ -480,16 +480,20 @@ assert.equal(retriedView.children[2].props.disabled, false, 'failed transport af
 assert.match(retriedView.children[4].children[0], /unavailable/, 'transport failure remains visible without automatic retries');
 
 const normal = await retrievalHarness();
-let normalCalls = [];
+let normalCalls = [], finishJobs;
 const normalRest = async path => {
   normalCalls.push(path);
   return path === '/desktop/retrieval'
     ? { embedding: { provider: 'default', model: 'm', dimensions: 768 }, reranker: { provider: 'disabled' }, embeddingProviders: ['default'], rerankerProviders: ['disabled'] }
-    : { jobs: [] };
+    : new Promise(resolve => { finishJobs = resolve; });
 };
 normal.render(normalRest); normal.runRequestEffect();
 normal.render(normalRest).children[2].props.onClick();
 await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+assert.equal(normal.render(normalRest).children[2].props.disabled, true,
+  'the provider form must wait for pending jobs before offering an edit');
+finishJobs({ jobs: [] });
+await new Promise(resolve => setImmediate(resolve));
 const normalView = normal.render(normalRest);
 assert.deepEqual(normalCalls, ['/desktop/retrieval', '/desktop/retrieval/jobs']);
 assert.equal(normalView.children[2].props.disabled, false, 'successful load clears busy state');

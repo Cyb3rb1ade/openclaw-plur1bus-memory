@@ -11,7 +11,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .migration_owner import card_fields, partition_import
+from .migration_owner import card_fields, keep_wiki_identity, partition_import
+from .memory_kind import wiki_entry
 from .validation import ValidationError, safe_agent_id
 from .validation import safe_memory_id, safe_status, safe_type
 
@@ -118,7 +119,7 @@ def _card_from_legacy(row: dict[str, Any], target_agent: str, source_agent: str 
     source_epistemic = str(row.get("epistemicStatus") or "").strip()
     if source_epistemic:
         card["epistemicStatus"] = source_epistemic
-    return card
+    return keep_wiki_identity(row, card)
 
 
 def _copy_agent_cards(snapshot: Path, target: Path, source_agent: str, target_agent: str,
@@ -135,6 +136,7 @@ def _copy_agent_cards(snapshot: Path, target: Path, source_agent: str, target_ag
         raise RuntimeError(f"legacy memories table is unreadable for {source_agent}") from error
     rows = source_table.to_arrow().to_pylist()
     cards = [_card_from_legacy(dict(row), target_agent, source_agent) for row in rows]
+    wiki_sources = {id(card): row for row, card in zip(rows, cards, strict=True) if wiki_entry(card)}
     # Canonical reinsert guard (upstream 7.4.0): a forgotten text bound to the
     # migration target scope is never revived by a bulk copy. Blocked cards are
     # skipped and counted honestly instead of failing the whole migration.
@@ -152,6 +154,13 @@ def _copy_agent_cards(snapshot: Path, target: Path, source_agent: str, target_ag
             for card in cards:
                 card.setdefault("epistemicStatus", "")
         target_db.create_table("memories", data=cards)
+        if wiki_sources:
+            # Only approved rows reach the private lookup sidecar. Never stage
+            # a tombstoned original merely because another scope retained its ID.
+            from .legacy_assets import stage_card_metadata
+            visible = [wiki_sources[id(card)] for card in cards if id(card) in wiki_sources]
+            stage_card_metadata(target_dir, source_agent, target_agent, visible,
+                                {row["id"]: safe_memory_id(row["id"]) for row in visible})
     return {
         "sourceAgent": source_agent,
         "targetAgent": target_agent,

@@ -15,7 +15,8 @@ import uuid
 from .domain import Plur1busDomain
 from .file_lock import open_existing
 from .generation import _reject_symlink_components
-from .knowledge import content_fingerprint, is_invalidated, knowledge_path, read_knowledge
+from .knowledge import content_fingerprint, is_invalidated, knowledge_path, parse_knowledge_ledger, read_knowledge
+from .neo_evidence import knowledge_proof
 from .knowledge_budget import compaction_limits, drop_incomplete_tail, integrated, plan_batch, resolve_knowledge_budget, units
 from .namespaces import resolve_namespace_routes
 from .runtime_lease import exclusive_generation_lease
@@ -69,7 +70,9 @@ def _candidates(domain, selector, latest, since, body):
             key = safe_memory_id(event["memoryId"])
             row, meta = rows.get(key), projections.get(key)
             text = str((row or {}).get("content") or "").strip()
-            if (row is None or meta is None or domain._knowledge_source_lifecycle(row) != "eligible"
+            proof = knowledge_proof(domain, selector, row, meta)
+            if (not proof or event.get("sourceProof", proof) != proof
+                    or domain._knowledge_source_lifecycle(row) != "eligible"
                     or is_invalidated(meta) or is_confidential(text, meta.get("sensitivity"))
                     or row.get("sensitivity") == "confidential" or row.get("type") not in ("fact", "decision")
                     or not text or len(text) > 2000 or text != event.get("text")
@@ -78,7 +81,7 @@ def _candidates(domain, selector, latest, since, body):
             elif key in pending:
                 waiting += 1
             else:
-                ready.append(event)
+                ready.append({**event, "sourceProof": proof})
     selected = ready[:max(0, _PENDING_CAP - len(pending))]
     return selected, {
         "promotions": len(events), "found": len(events) - len(missing), "missing": len(missing),
@@ -108,9 +111,7 @@ def align_knowledge(domain: Plur1busDomain, *, since: str = DEFAULT_SINCE, show_
         with os.fdopen(open_existing(ledger), "rb") as stream:
             original = stream.read()
         # Strict parsing prevents treating a damaged confirmation log as an empty queue.
-        if original and not original.endswith(b"\n"):
-            raise ValueError("incomplete promotion ledger")
-        events = [json.loads(line) for line in original.splitlines() if line.strip()]
+        events = parse_knowledge_ledger(original)
         latest = domain._latest_knowledge_events(events, selector)
         _, stored, revision = read_knowledge(path)
         body = drop_incomplete_tail(stored)

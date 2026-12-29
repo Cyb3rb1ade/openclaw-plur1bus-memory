@@ -14,9 +14,15 @@ _TRIM_MARGIN = 8
 TRUNCATION_MARKER = "\n<!-- memory context truncated -->"
 
 
-def trim_memory_items(items: list[str], max_chars: object, display_order: list[int] | None = None) -> str:
+def trim_memory_items(items: list[str], max_chars: object, display_order: list[int] | None = None,
+                      *, receipt: dict | None = None) -> str:
     """Keep the highest-ranked complete records, then apply their display order."""
+    if receipt is not None:
+        receipt["count"] = 0
+
     def render(kept: list[str]) -> str:
+        if receipt is not None:
+            receipt["count"] = len(kept)
         if display_order is None:
             return "\n".join(kept)
         return "\n".join(kept[index] for index in display_order if index < len(kept))
@@ -32,13 +38,14 @@ def trim_memory_items(items: list[str], max_chars: object, display_order: list[i
             break
         kept.append(item)
         size += needed
-    return render(kept) + TRUNCATION_MARKER if kept else ""
+    return render(kept) + (TRUNCATION_MARKER if kept else "")
 
 
 def apply_global_inject_budget(
     *,
     blocks: list[dict[str, Any]] | None = None,
     max_chars: object = None,
+    receipt: dict | None = None,
 ) -> str:
     """Join ``blocks`` with blank lines, capped at ``max_chars`` characters.
 
@@ -73,13 +80,16 @@ def apply_global_inject_budget(
         block = current[index]
         overflow = len(join(current)) - cap_int
         if len(block["text"]) <= overflow + _TRIM_MARGIN:
+            if receipt is not None and block["name"] == "memories":
+                receipt["count"] = 0
             current.pop(index)
             continue
         allowed = max(0, len(block["text"]) - overflow - _TRIM_MARGIN)
         # Native memories carry complete record boundaries. Structured overlays
         # have no safe partial boundary, so drop the whole block on overflow.
         if isinstance(block["items"], list):
-            trimmed = trim_memory_items(block["items"], allowed, block["displayOrder"])
+            trimmed = trim_memory_items(block["items"], allowed, block["displayOrder"],
+                                        receipt=receipt if block["name"] == "memories" else None)
         elif "<" in block["text"]:
             trimmed = ""
         else:

@@ -10,35 +10,45 @@ ROOT = Path(__file__).resolve().parents[2]
 BASE = "bcb80ccef6ce5ab9e4604cfe923901885cc59d9e"
 TARGET = "039329d0c74525448190b0bd2ec3ef3551ed168f"
 HERMES_BASE = "34dfd2102a079ec818818aca39dba81134b69d2a"
-# Native 7.27.3 additions keep exact Git blob comparisons for post-port changes.
+# Keep exact Git blob comparisons across native runtime and adapter revisions.
 HERMES_REVIEWED_BLOBS = {
+    # 7.29.7. See docs/audits/hermes-7.29.7-coverage.md for behavior and regression files.
+    "plur1bus-controls/src/plur1bus_controls/command_parse.py": "3709f22fb60b90bf0ba96ccd2ca1a77dd294d061",
+    "plur1bus-controls/src/plur1bus_controls/confirmations.py": "0ab510307c404ec67e6e46d03474e54e6fc47a08",
+    "plur1bus-hermes/src/plur1bus_hermes/cache.py": "e8527886e77941b8749b58f32224ed4714596035",
+    "plur1bus-hermes/src/plur1bus_hermes/critical_reply_intent.py": "c65c7484f19a2b7b85bf7483707a44892158048b",
+    "plur1bus-hermes/src/plur1bus_hermes/critical_review.py": "75dca960a84e46f7b9750f441e90d9004eecb262",
+    "plur1bus-hermes/src/plur1bus_hermes/episode_narrative.py": "15a4b329b376b6d04b5a6654a96a3c9c31d87be1",
+    "plur1bus-hermes/src/plur1bus_hermes/restore_guard.py": "ab16366ad9dcee045432d1fbf42af5a6069f55ba",
+    "plur1bus-hermes/src/plur1bus_hermes/tombstone.py": "308052e59238acd691aaf5239a1366043ec97007",
+    "plur1bus-hermes/src/plur1bus_hermes/valid_time.py": "39bdd51ebdcab71b5e311d939250b5f01702b203",
     # Scheduled jobs per card. Covered by test_scheduled_card_jobs_7295.
-    "plur1bus-hermes/src/plur1bus_hermes/obsidian_maintenance.py": "3e58e75a195c4716839311baa154156d46482b41",
-    "plur1bus-hermes/src/plur1bus_hermes/proactive.py": "ac749bfe3ec9ad46b10b897bf90e51313ca1bec7",
+    "plur1bus-hermes/src/plur1bus_hermes/obsidian_maintenance.py": "012a2a50655ba580fd550537cea7d9cd8af24b4d",
+    "plur1bus-hermes/src/plur1bus_hermes/proactive.py": "d1712832b7a135c338546995a260c902a7ecd7be",
     # 7.29.0. Review routes and ownership checks are covered by the native scenarios.
-    "plur1bus-controls/src/plur1bus_controls/commands.py": "44112a4b141739448d5ab0f6e1dfcd5397dcf9d6",
-    "plur1bus-hermes/src/plur1bus_hermes/automatic_merge.py": "a10f01f49a76d7e4ed94b22feda622a86007ea46",
-    "plur1bus-hermes/src/plur1bus_hermes/cognitive_prompt.py": "090412dd064830113bf6ab3bbea90d5807dff232",
-    "plur1bus-hermes/src/plur1bus_hermes/dreaming.py": "4457e9fb3f368e9f0b7a43456c36247ef6146a6e",
-    "plur1bus-hermes/src/plur1bus_hermes/durable_merge.py": "60188b6081b031ffb33fe543f9491acb28e0c2b1",
+    "plur1bus-controls/src/plur1bus_controls/commands.py": "59d79e5a9d04631eb193febc40d785dab20b9202",
+    "plur1bus-hermes/src/plur1bus_hermes/automatic_merge.py": "42ef6b278f7a61ff4fa89f2a6f253ff594db55b6",
+    "plur1bus-hermes/src/plur1bus_hermes/cognitive_prompt.py": "f200e023f62e390d56da1fc2459bfbd4ec2b5256",
+    "plur1bus-hermes/src/plur1bus_hermes/dreaming.py": "2690e1961c77954650348304f5c9168d48339de8",
+    "plur1bus-hermes/src/plur1bus_hermes/durable_merge.py": "981ba4a577efe61069a52652b7b0af1585f2f7a7",
     "plur1bus-hermes/src/plur1bus_hermes/contradiction_disclosure.py": "3e4bb317e31d02d9738c73ae5d06897f008bef43",
-    "plur1bus-hermes/src/plur1bus_hermes/legacy_assets.py": "ef63e79d48eea06875e2fd44b7b8f2c658c4e228",
-    "plur1bus-hermes/src/plur1bus_hermes/knowledge.py": "32cdce1346cd0739eced3f107b4e0d98d1203e50",
-    "plur1bus-hermes/src/plur1bus_hermes/shared_pools.py": "ebb19a3f3069c328ba3b6bd4c408655e9dba2fa3",
+    "plur1bus-hermes/src/plur1bus_hermes/legacy_assets.py": "b3f8e5a6df65584da9f67f1e2d5a33a6d011e1a1",
+    "plur1bus-hermes/src/plur1bus_hermes/knowledge.py": "9f54a4630d69e8165c9e472139d4984791710898",
+    "plur1bus-hermes/src/plur1bus_hermes/shared_pools.py": "7b5ced5f2d8df5219742f15bfc79ccad14e44b36",
     "plur1bus-hermes/src/plur1bus_hermes/validation.py": "db323a6956997d0b904c10a5f961e7ee09c6ee70",
     # 7.27.3. Knowledge provider diagnostics omit the managed file even when enabled.
     "plur1bus-hermes/src/plur1bus_hermes/llm_diagnostics.py": "836662cbb469c688829cfeda94bd27fa88841b7a",
     "plur1bus-hermes/src/plur1bus_hermes/llm_cache.py": "684de92f6fb69ee0b445230427457db293b213b7",
-    "plur1bus-hermes/src/plur1bus_hermes/snapshot.py": "6c61c8d5240707ded8fba7fc7f144ac3679fc626",
-    "plur1bus-hermes/src/plur1bus_hermes/cognition.py": "e23d07645869b5470dc89ad35532d4a7e3f9c582",
-    "plur1bus-hermes/src/plur1bus_hermes/mood.py": "16dc1acabca8dbb2e8c6221f2ca75fb58f909723",
-    "plur1bus-hermes/src/plur1bus_hermes/query_refinement.py": "7fab5136af1e8b8de77b4e9cbd8cd5a1e1cd9ea2",
-    "plur1bus-hermes/src/plur1bus_hermes/reembed.py": "afd7bf67ca56d0bc0d805863f9f2b3736ed6384c",
+    "plur1bus-hermes/src/plur1bus_hermes/snapshot.py": "b13c867884a340d4aa76aa795f11ea2ebed865b0",
+    "plur1bus-hermes/src/plur1bus_hermes/cognition.py": "7f21e657c3d9b159a8a9332949612767334b8753",
+    "plur1bus-hermes/src/plur1bus_hermes/mood.py": "572cf97201c8cc2d65ed6c4be8bd4a4e2b731206",
+    "plur1bus-hermes/src/plur1bus_hermes/query_refinement.py": "94db7253ac15c714a06a35cbb7a93e86d88437fb",
+    "plur1bus-hermes/src/plur1bus_hermes/reembed.py": "ddcc69d1ca819602904ba1ad7d9a2f740e785113",
     # Hermes.1 certified recall identities and safe retrieval setup.
-    "plur1bus-hermes/src/plur1bus_hermes/generation.py": "11cbc6ce344084b89ab1a9978d986889591dd1de",
+    "plur1bus-hermes/src/plur1bus_hermes/generation.py": "e4714fc9433c8b2ac5c26d19d6eb6c769e6ca2a4",
     "plur1bus-hermes/src/plur1bus_hermes/namespaces.py": "5441b42c08d9fe12e2beeac38f410121b0dab16f",
-    "plur1bus-hermes/src/plur1bus_hermes/reembed_staged.py": "9920ace225a6017aee8e8672c9c6faf27df5a499",
-    "plur1bus-hermes/src/plur1bus_hermes/setup_retrieval.py": "acee2b715ba777e817e1b46627b74d9578f385db",
+    "plur1bus-hermes/src/plur1bus_hermes/reembed_staged.py": "8374cede37d70774f196aae93348d7a5f8ad6ed2",
+    "plur1bus-hermes/src/plur1bus_hermes/setup_retrieval.py": "dabdde9d3232d84c7209ab9c174cd1cdce98283b",
 }
 
 

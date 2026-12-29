@@ -10,11 +10,11 @@ import uuid
 from typing import Any
 
 from .durable_merge import (
-    build_proposal, candidate_clause, persist_proposal, proposal_matches_session, proposal_revision,
+    build_proposal, candidate_clause, checked_candidate, persist_proposal, proposal_matches_session, proposal_revision,
 )
 from .critical import can_use_for_automation
+from .merge_policy import automatic_merge_enabled, similar_vectors
 from .store_session import same_store_session
-from .valid_time import has_disjoint_validity_windows, normalize_timestamp
 from .validation import resolve_inside
 
 
@@ -26,9 +26,9 @@ def try_store_merge(runtime: Any, incoming: dict[str, Any], vector: list[float])
     insert. Stable input identity finds that proposal before a new ANN lookup.
     """
     config = runtime.config.get("merging") or {}
-    if (config.get("enabled") is not True or config.get("autoApply") is not True
-        or runtime.scope_binding.scope_type != "agent-private"
+    if (runtime.scope_binding.scope_type != "agent-private"
         or not can_use_for_automation(incoming)
+        or incoming.get("epistemicStatus") != "observed"
         or incoming.get("sourceRole") != "user" or incoming.get("expiresAt")
         or len(incoming["content"]) > 6000):
         return None
@@ -39,6 +39,8 @@ def try_store_merge(runtime: Any, incoming: dict[str, Any], vector: list[float])
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     proposal_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "plur1bus:auto-store:" + digest))
     lexical = runtime.data_dir / "state" / "merge-proposals" / f"{proposal_id}.json"
+    if not automatic_merge_enabled(runtime.config) and not lexical.exists():
+        return None
     if lexical.is_symlink() or lexical.parent.is_symlink() or lexical.parent.parent.is_symlink():
         raise ValueError("unsafe automatic merge proposal")
     path = resolve_inside(str(runtime.data_dir), "state", "merge-proposals", f"{proposal_id}.json")
@@ -52,10 +54,14 @@ def try_store_merge(runtime: Any, incoming: dict[str, Any], vector: list[float])
             raise ValueError("automatic merge proposal identity differs")
         # A legacy proposal ID alone is not authority to reuse another chat's
         # receipt, even for a byte-identical message and the same agent.
-        if (not proposal_matches_session(runtime, proposal)
-                or not same_store_session(runtime, incoming, proposal["candidateSnapshot"])):
+        if not same_store_session(runtime, incoming, proposal["candidateSnapshot"]):
             return None
+        if (not proposal_matches_session(runtime, proposal) or incoming != proposal.get("incomingSnapshot")
+                or proposal.get("trigger") != "automatic-store-lossless"):
+            raise RuntimeError("automatic merge is unresolved after a policy or evidence change")
     else:
+        if not automatic_merge_enabled(runtime.config):
+            return None
         backend = runtime._internal_llm
         if not backend.available():
             return None
@@ -66,31 +72,18 @@ def try_store_merge(runtime: Any, incoming: dict[str, Any], vector: list[float])
         if not where:
             return None
         rows = table.search(vector).where(where).limit(5).to_list()
-        threshold = max(0.9, min(1.0, float(config.get("similarityThreshold", 0.95))))
+        threshold = config.get("similarityThreshold", 0.95)
+        if type(threshold) not in (int, float) or not math.isfinite(threshold):
+            return None
+        threshold = max(0.9, min(1.0, threshold))
         candidate = None
-        conflicts = runtime._domain._conflicted_ids(runtime._domain._scope_selector(
-            acl_bindings=runtime.scope_binding.as_dict()))
         for row in rows:
-            if (not same_store_session(runtime, incoming, row)
-                or not can_use_for_automation(row) or row.get("id") in conflicts
-                or row.get("status") != "active"
-                or row.get("sourceRole") not in {"user", "merge"}
-                or normalize_timestamp(row.get("expiresAt"))
-                or has_disjoint_validity_windows(row, incoming)):
+            if not similar_vectors(row.get("vector"), vector, threshold):
                 continue
-            old_text = str(row.get("content") or "")
-            if not old_text or old_text == incoming["content"] or len(old_text) + len(incoming["content"]) + 1 > 12000:
+            checked = checked_candidate(runtime, table, row, incoming)
+            if not checked:
                 continue
-            stored_vector = row.get("vector")
-            if stored_vector is None or len(stored_vector) != len(vector):
-                continue
-            left, right = [float(x) for x in stored_vector], [float(x) for x in vector]
-            if not all(math.isfinite(x) for x in left + right):
-                continue
-            norm = math.sqrt(sum(x*x for x in left) * sum(x*x for x in right))
-            if not norm or sum(a*b for a, b in zip(left, right)) / norm < threshold:
-                continue
-            candidate = {key: value for key, value in row.items() if key != "vector" and not key.startswith("_")}
+            candidate, sensitivity = checked
             break
         if candidate is None:
             return None
@@ -110,7 +103,7 @@ def try_store_merge(runtime: Any, incoming: dict[str, Any], vector: list[float])
             or decision.get("sameTopic") is not True or decision.get("contradiction") is not False):
             return None
         proposal = build_proposal(runtime.agent_id, candidate, incoming,
-                                  candidate["content"] + "\n" + incoming["content"])
+                                  candidate["content"] + "\n" + incoming["content"], sensitivity=sensitivity)
         if proposal is None:
             return None
         proposal.update({"proposalId": proposal_id, "scopeKey": runtime.scope_key,

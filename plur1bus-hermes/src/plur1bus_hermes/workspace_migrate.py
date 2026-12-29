@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .card_ownership import portable_memory_id as _portable_memory_id
 from .migrate import (
     _as_list,
     _as_path,
@@ -26,8 +27,9 @@ from .migrate import (
 from .legacy_assets import normalize_legacy_status, stage_card_metadata, stage_complete_assets
 from .reembed import _read_json
 from .runtime import EmbeddingBackend
-from .migration_owner import card_fields, partition_import
-from .validation import ValidationError, safe_agent_id, safe_memory_id, safe_status, safe_type
+from .migration_owner import card_fields, keep_wiki_identity, partition_import
+from .memory_kind import wiki_entry
+from .validation import ValidationError, safe_agent_id, safe_status, safe_type
 
 
 def _utcnow() -> str:
@@ -92,17 +94,6 @@ def _migratable_agents(root: Path) -> tuple[list[dict[str, Any]], list[str]]:
     return agents, skipped
 
 
-def _portable_memory_id(raw_id: Any, source_agent: str) -> str:
-    """Preserve valid UUIDs and deterministically translate legacy identifiers."""
-    value = str(raw_id or "").strip()
-    try:
-        return safe_memory_id(value)
-    except ValidationError:
-        if not value:
-            raise ValidationError("legacy memory has no id")
-        return str(uuid.uuid5(uuid.NAMESPACE_URL, f"plur1bus-openclaw:{source_agent}:{value}"))
-
-
 def _workspace_card(
     row: dict[str, Any],
     agent_id: str,
@@ -137,7 +128,7 @@ def _workspace_card(
     source_epistemic = str(row.get("epistemicStatus") or "").strip()
     if source_epistemic:
         card["epistemicStatus"] = source_epistemic
-    return card
+    return keep_wiki_identity(row, card)
 
 
 def _legacy_rows(snapshot: Path, source_agent: str) -> list[dict[str, Any]]:
@@ -301,7 +292,7 @@ def _stage_agents(
             # Reject staging produced by a pre-ACL serializer, a different
             # snapshot, or a previous run under a different target registry.
             def proof(card):
-                return (card["id"], card["content"], card["status"], card["type"],
+                return (card["id"], card["content"], card["status"], card["type"], wiki_entry(card),
                         card.get("epistemicStatus") or "",
                         json.dumps({key: card.get(key) for key in (
                             "agentId", "scopeKey", "scopeType", "aclBindings", "confirmed", "ownerKey",
@@ -313,7 +304,7 @@ def _stage_agents(
                 raise ValidationError("staging ownership or lifecycle changed; restart from the snapshot")
         metadata_count = stage_card_metadata(agent_dir, source_agent, target_agent, rows, id_map)
         pending_rows, contents = _pending_resume_rows(rows, existing_rows, source_agent)
-        preserve_epistemic = any(row.get("epistemicStatus") for row in rows)
+        preserve_epistemic = any(row.get("epistemicStatus") or wiki_entry(row) for row in rows)
         completed_rows = len(existing_rows)
         _append_event(
             log_file,

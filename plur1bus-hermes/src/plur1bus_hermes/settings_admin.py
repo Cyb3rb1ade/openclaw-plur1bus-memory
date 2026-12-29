@@ -1,9 +1,12 @@
 """Closed, profile-bound operator settings; saved does not mean activated."""
 from __future__ import annotations
 
+from .agent_options import option_key, option_row
+
 import copy
 from contextlib import contextmanager
 import json
+import logging
 import re
 
 from .feature_models import PURPOSE_FEATURE, configured_routes
@@ -75,7 +78,7 @@ HELP = {
     "merging.enabled": "Inhaltlich verwandte Erinnerungen auf eine Zusammenführung prüfen. Die bestehenden Sicherheits- und Freigaberegeln gelten weiter.",
     "gc.enabled": "Die konfigurierte Speicherbereinigung aktivieren. Ein globales Kartenlimit lässt sich in dieser Hermes-Version noch nicht über die Oberfläche festlegen.",
     "obsidianBridge.watch": "Änderungen im konfigurierten Obsidian-Workspace beobachten. Ohne eingerichteten Workspace gibt es nichts zu synchronisieren.",
-    "obsidianBridge.autoApplyLowRisk": "Nur beim aktivierten Obsidian-Watch: kurze, risikoarme Notizen automatisch als unbestätigte Erinnerungen im privaten Profil speichern. Gemeinsame Speicher und KNOWLEDGE.md bleiben unangetastet.",
+    "obsidianBridge.autoApplyLowRisk": "Der Ordnerwächter oder die Morgenprüfung darf risikoarme Notizen als unbestätigte Erinnerungen im privaten Profil speichern. Gemeinsame Speicher und KNOWLEDGE.md bleiben unangetastet.",
     "skillWorkshop.enabled": "Wiederkehrende Abläufe als Skill-Vorschläge aufbereiten. Vorschläge lassen sich im Skill Workshop prüfen und veröffentlichen.",
     "schicht15.enabled": "Zusätzliche kognitive Verarbeitung aktivieren. Verfügbarkeit und LLM-Nutzung hängen von den eingerichteten Funktionen ab.",
     "semanticLens.enabled": "Den Abruf um semantisch verknüpfte Erinnerungen ergänzen. Der private Index funktioniert auch ohne Obsidian. Bei gewählter Erlebnisstufe ist dafür mindestens Accurate nötig.",
@@ -137,7 +140,7 @@ EN_HELP = {
     "merging.enabled": "Review related memories for a possible merge. The existing approval rules apply.",
     "gc.enabled": "Run the configured memory cleanup. A global card limit is not editable here.",
     "obsidianBridge.watch": "Watch changes in the configured Obsidian workspace.",
-    "obsidianBridge.autoApplyLowRisk": "With Obsidian watching enabled, save short low-risk notes as unverified private memories.",
+    "obsidianBridge.autoApplyLowRisk": "Allow the watcher or an enabled morning review to import low-risk notes as unverified private memories.",
     "skillWorkshop.enabled": "Turn recurring workflows into skill proposals. Review and publish proposals in the Skill Workshop.",
     "schicht15.enabled": "Enable additional cognitive processing for the configured features and models.",
     "semanticLens.enabled": "Supplement recall with semantically related memories. The private index works without Obsidian. When using experience levels, choose Accurate or higher.",
@@ -173,6 +176,60 @@ EN_MODEL_LABELS = {
 # Each field is shown only through the authenticated, profile-bound settings view.
 # Large integer ranges are bounded at both ends without expanding every option.
 EXTENSIONS = {
+    "temporalContext.enabled": (True, "Conversation gap hints", "Hinweise zu Gesprächspausen",
+        "Include the time since previous activity in this session and a hint about resuming. The basic clock remains available.",
+        "Ergänzt zur Uhrzeit einen Hinweis auf die Gesprächspause und den Wiedereinstieg in dieser Sitzung."),
+    "merging.policy": (("exact", "semantic"), "Automatic duplicate handling", "Automatischer Umgang mit Duplikaten",
+        "Exact keeps similar messages separate. Only line endings may differ. Semantic restores similarity matching. If auto-apply is already enabled, a model may replace originals with a summary.",
+        "Exakt hält ähnliche Nachrichten getrennt. Nur Zeilenumbrüche dürfen abweichen. Semantisch erlaubt den Ähnlichkeitsvergleich. Bei bereits aktivierter automatischer Übernahme kann ein Modell Originale durch eine Zusammenfassung ersetzen."),
+    "reminders.autoExtract": (True, "Detect reminder requests", "Terminwünsche erkennen",
+        "Look for reminder requests in new user messages. Review the proposed time before scheduling. An explicitly configured decision model may receive the request.",
+        "Neue Nutzernachrichten auf Terminwünsche prüfen. Bestätige den vorgeschlagenen Zeitpunkt vor dem Einplanen. Ein ausdrücklich eingerichtetes Entscheidungsmodell kann die Anfrage erhalten."),
+    "review.morningButtons": (True, "Morning review cards", "Karten für die Morgenprüfung",
+        "Review notes one by one or approve low-risk suggestions together in a verified private chat. With delivery off you can still review manually.",
+        "Notizen im bestätigten Privatchat einzeln prüfen oder Vorschläge mit niedrigem Risiko zusammen freigeben. Bei ausgeschalteter Zustellung kannst du weiterhin manuell prüfen."),
+    "obsidianBridge.enabled": (False, "Obsidian workspace", "Obsidian-Arbeitsbereich",
+        "Allow the configured workspace to be used for note reviews. Watching and automatic imports are separate choices.",
+        "Den eingerichteten Arbeitsbereich für Notizprüfungen verwenden. Beobachten und automatische Importe bleiben gesonderte Einstellungen."),
+    "obsidianBridge.noteImportExcludeReplaceDefaults": (False, "Replace default exclusions", "Standardausnahmen ersetzen",
+        "Use only your own exclusion patterns in addition to protected paths. Previously excluded personal files can then appear for review.",
+        "Nur eigene Ausnahmen zusätzlich zu den geschützten Pfaden verwenden. Bisher ausgeschlossene persönliche Dateien können dann zur Prüfung erscheinen."),
+    "obsidianBridge.staleBundleMaxAgeDays": ((7, 1, 3650), "Review lifetime (days)", "Prüffrist (Tage)",
+        "Daily maintenance expires outstanding reviews, including approvals not yet applied. This also works when watching is off.",
+        "Die Tagespflege lässt offene Prüfungen und noch nicht übernommene Freigaben verfallen. Das gilt auch bei ausgeschalteter Beobachtung."),
+    "obsidianBridge.graphLinks.semanticDiscovery.enabled": (False, "Export semantic links", "Semantische Verknüpfungen exportieren",
+        "Refresh links in managed notes in the configured workspace. Manual links are preserved. Requires an enabled, writable vault.",
+        "Verknüpfungen in verwalteten Notizen des eingerichteten Arbeitsbereichs aktualisieren. Eigene Links bleiben erhalten. Der Vault muss aktiviert und beschreibbar sein."),
+    "obsidianBridge.morningReview.enabled": (False, "Prepare morning review", "Morgenprüfung vorbereiten",
+        "Prepare changed notes each morning. Check delivery below. Automatic imports require separate permission.",
+        "Geänderte Notizen morgens zur Prüfung vorbereiten. Prüfe unten die Zustellung. Automatische Übernahmen erfordern eine gesonderte Freigabe."),
+    "obsidianBridge.eveningReview.enabled": (False, "Evening reminder", "Abenderinnerung",
+        "Only send a reminder when the latest review from the last 24 hours still has open suggestions.",
+        "Nur erinnern, wenn im neuesten Paket der letzten 24 Stunden noch Vorschläge offen sind."),
+    "obsidianBridge.morningReview.delivery": (("announce", "silent"), "Morning delivery", "Morgendliche Zustellung",
+        "Announce new reviews in a verified private chat or prepare them silently. Manual review remains available.",
+        "Neue Prüfungen im bestätigten Privatchat ankündigen oder still vorbereiten. Die manuelle Prüfung bleibt verfügbar."),
+    "obsidianBridge.eveningReview.delivery": (("announce", "silent"), "Evening delivery", "Abendliche Zustellung",
+        "Allow a private reminder for open suggestions. Silent mode sends no reminder.",
+        "Eine private Erinnerung an offene Vorschläge zulassen. Im stillen Modus wird keine Erinnerung verschickt."),
+    "obsidianBridge.morningReview.hour": ((9, 0, 23), "Morning hour", "Uhrzeit der Morgenprüfung",
+        "Hour from 0 to 23 in the review time zone. Requires the hourly maintenance job.",
+        "Stunde von 0 bis 23 in der Zeitzone der Prüfung. Erfordert die stündliche Wartung."),
+    "obsidianBridge.eveningReview.hour": ((18, 0, 23), "Evening hour", "Uhrzeit der Abenderinnerung",
+        "Hour from 0 to 23. Uses the morning time zone unless the evening has its own.",
+        "Stunde von 0 bis 23. Ohne eigene Abendzeitzone gilt die Zeitzone der Morgenprüfung."),
+    "maintenance.compaction.enabled": (False, "Compact memory tables", "Speichertabellen verdichten",
+        "Daily maintenance combines small fragments and removes old table versions. Current memories stay in place. Writers may wait during this step.",
+        "Die Tagespflege bündelt kleine Fragmente und entfernt alte Tabellenversionen. Aktuelle Erinnerungen bleiben erhalten. Schreibvorgänge können währenddessen warten."),
+    "maintenance.compaction.keepDays": ((7, 1, 3650), "Keep table versions (days)", "Tabellenversionen behalten (Tage)",
+        "Keep at least this many days of old versions when compacting. This does not replace a backup.",
+        "Ältere Versionen beim Verdichten mindestens so viele Tage behalten. Eine Sicherung bleibt sinnvoll."),
+    "maintenance.compaction.minFragments": ((100, 2, 100000), "Minimum fragments", "Mindestzahl an Fragmenten",
+        "Start compaction when this limit or the version limit is reached.",
+        "Verdichten, sobald diese Grenze oder die Versionsgrenze erreicht ist."),
+    "maintenance.compaction.minVersions": ((500, 2, 1000000), "Minimum versions", "Mindestzahl an Versionen",
+        "Start compaction when this limit or the fragment limit is reached.",
+        "Verdichten, sobald diese Grenze oder die Fragmentgrenze erreicht ist."),
     "skillWorkshop.hostSync.enabled": (False, "Check published skills", "Veröffentlichte Skills prüfen",
         "Compare published skills with the files in this profile. Manual edits are preserved.",
         "Veröffentlichte Skills mit den Dateien dieses Profils abgleichen. Manuelle Änderungen bleiben erhalten."),
@@ -336,6 +393,9 @@ def _put(config, path, value):
 def _boolean_setting(config, key, default):
     if key in {"recall.scopeArm.enabled", "recall.neighborExpansion.enabled"}:
         return targeted_recall_arm(config, key.split(".")[1]).get("enabled") is True
+    if key == "reminders.autoExtract":
+        from .decision import reminder_detection_enabled
+        return reminder_detection_enabled(config)
     if key.startswith("review."):
         # Delivery defaults on only for absent fields. Match the runtime's
         # fail-closed handling of invalid hand-written configuration.
@@ -346,6 +406,50 @@ def _boolean_setting(config, key, default):
         return parity_feature_enabled(config, section)
     value = _get(config, key, default)
     return value if type(value) is bool else default
+
+
+_EXCLUDES = "obsidianBridge.noteImportExclude"
+_REVIEW_ZONE = "obsidianBridge.morningReview.timezone"
+_EVENING_ZONE = "obsidianBridge.eveningReview.timezone"
+_HOURS = {"obsidianBridge.morningReview.hour", "obsidianBridge.eveningReview.hour"}
+
+
+def _review_hour(config, key):
+    """Only present whole-hour schedules that the GUI can represent exactly."""
+    block = _get(config, key.rsplit(".", 1)[0], {})
+    if not isinstance(block, dict):
+        return None
+    if "hour" in block:
+        value = block["hour"]
+    elif "cron" in block:
+        match = re.fullmatch(r"0\s+(\d{1,2})\s+\*\s+\*\s+\*", str(block["cron"]).strip())
+        value = int(match[1]) if match else None
+    else:
+        value = INTEGERS[key][0]
+    return value if type(value) is int and 0 <= value <= 23 else None
+
+
+def _exclude_lines(value):
+    from .obsidian_sources import validate_import_config
+    if not isinstance(value, str) or len(value) > 25700 or "\r" in value:
+        raise ValidationError("invalid exclusions")
+    values = value.split("\n") if value else []
+    if len(values) > 100 or any(v != v.strip() for v in values):
+        raise ValidationError("use one relative pattern per line")
+    validate_import_config({"noteImportExclude": values})
+    return values
+
+
+def _custom_mode(config):
+    """A custom service needs a usable target. Never return the address to the renderer."""
+    from .decision_endpoint import endpoint_for
+    primary = _get(config, "decisionModel.custom.baseUrl")
+    legacy = _get(config, "reminders.jev.baseUrl")
+    try:
+        endpoint_for(primary or legacy)
+    except ValueError:
+        return None
+    return "current" if primary else "legacy"
 
 
 _LOCAL_FIELDS = {"localInference.endpointUrl": "baseUrl", "localInference.model": "model"}
@@ -441,17 +545,41 @@ def public_settings(view, *, language="en"):
     level, level_source = selection(view.config, view.agent_id)
     from .media_space import media_service_status
     service = media_service_status(view)
+    from .obsidian_sources import review_schedule, vault_options
+    from .validation import resolve_inside, safe_agent_id
+    data_dir = getattr(view, "data_dir", None)
+    workspace = (resolve_inside(str(data_dir), "profiles", safe_agent_id(view.agent_id), "workspace")
+                 if data_dir is not None else None)
+    resolved = {name: vault_options(view.config, view.agent_id, workspace, name, level=level)
+                for name in ("morningReview", "eveningReview", "semanticDiscovery")}
+    schedules = {}
+    for name in ("morningReview", "eveningReview"):
+        raw = _get(view.config, "obsidianBridge." + name)
+        current = resolved[name] or (raw if isinstance(raw, dict) else {})
+        schedules[name] = review_schedule(view.config, current, resolved["morningReview"])
     for key, choices in ENUMS.items():
         fallback = "off" if key == "recall.decisionFilter.mode" and view.config.get("setupProfile") == "safe" else choices[0]
         value = level if key == "experience.level" else _get(view.config, key, fallback)
+        if key in {"obsidianBridge.morningReview.delivery", "obsidianBridge.eveningReview.delivery"}:
+            value = schedules[key.split(".")[1]][1]
         if key == "decisionModel.provider" and value == "typesafe":
             value = "jev"
+        if key == "decisionModel.provider":
+            custom = _custom_mode(view.config)
+            if not custom and value != "custom":
+                choices = tuple(c for c in choices if c != "custom")
+            if custom == "legacy" and value != "auto":
+                choices = tuple(c for c in choices if c != "auto")
         settings.append({"id": key, "value": value if value in choices else choices[0], "choices": list(choices)})
         if key in _MEDIA_MODES:
             settings[-1]["setup"] = {**_media_setup(view.config, key), "service": service}
     router = view.config.get("llmRouter") or {}
     for key, (default, minimum, maximum) in INTEGERS.items():
         value = _get(view.config, key, default)
+        if key in _HOURS:
+            value = _review_hour(view.config, key)
+            if value is None:
+                continue
         if key == "schicht15.knowledgeMaxTokens":
             from .knowledge_budget import resolve_knowledge_budget
             value = resolve_knowledge_budget(view.config.get("schicht15"), view.agent_id)["cap"]
@@ -462,7 +590,27 @@ def public_settings(view, *, language="en"):
         settings.append({"id": key, "value": value, "choices": [] if maximum - minimum > 100 else list(range(minimum, maximum + 1)),
                          "suggestion": key.startswith("mediaSpace.") and _get(view.config, key) is None and ".storage." not in key,
                          "minimum": minimum, "maximum": maximum})
-    overrides = (router.get("agentModels") or {}).get(view.agent_id) or {}
+    exclusions = _get(view.config, _EXCLUDES, [])
+    if isinstance(exclusions, list) and all(isinstance(item, str) for item in exclusions):
+        try:
+            text = "\n".join(exclusions)
+            if _exclude_lines(text) == exclusions:
+                settings.append({"id": _EXCLUDES, "value": text, "choices": [], "editor": "lines",
+                                 "maxLength": 25700, "placeholder": "Private/**\nDrafts/*.md"})
+        except ValueError:
+            logging.getLogger(__name__).warning("Obsidian exclusions are not editable until manually corrected")
+    chat_zone = view.config.get("timezone") or ""
+    if isinstance(chat_zone, str) and re.fullmatch(r"[a-zA-Z0-9_+/-]{0,96}", chat_zone):
+        settings.append({"id": "timezone", "value": chat_zone, "choices": [], "editor": "text",
+                         "maxLength": 96, "placeholder": "Europe/Berlin"})
+    for zone_id in (_REVIEW_ZONE, _EVENING_ZONE):
+        zone = schedules[zone_id.split(".")[1]][0]
+        if isinstance(zone, str) and re.fullmatch(r"[a-zA-Z0-9_+/-]{1,96}", zone):
+            settings.append({"id": zone_id, "value": zone, "choices": [], "editor": "text",
+                             "maxLength": 96, "placeholder": "Europe/Berlin"})
+    overrides = option_row(router.get("agentModels"), view.agent_id)
+    if not isinstance(overrides, dict):
+        overrides = {}
     catalog = configured_routes(view.config)
     for task in MODEL_TASKS:
         selected = overrides.get(task, "")
@@ -472,11 +620,11 @@ def public_settings(view, *, language="en"):
     review_group = "Private Freigaben" if german else "Private approvals"
     review_help = (
         "PLUR1BUS Controls sendet Anfragen nur in verifizierte Privatchats. Für Discord und Slack musst du den "
-        "Besitzer pro Agent hinterlegen. Telegram unterstützt Schaltflächen. Ohne Entscheidung verfallen Vorschläge "
-        "nach 24 Stunden. Die Befehle bleiben auch bei ausgeschaltetem Versand verfügbar."
+        "Besitzer pro Agent hinterlegen. Telegram unterstützt Schaltflächen. Modell- und Merge-Vorschläge verfallen "
+        "nach 24 Stunden. Für die Morgenprüfung gilt die Prüffrist unter Obsidian. Die Befehle bleiben bei ausgeschaltetem Versand verfügbar."
         if german else
         "PLUR1BUS Controls sends requests only to verified private chats. For Discord and Slack, assign an owner "
-        "to this agent. Telegram supports buttons. Undecided proposals expire after 24 hours. "
+        "to this agent. Telegram supports buttons. Model and merge proposals expire after 24 hours. Morning reviews use the lifetime set under Obsidian. "
         "Review commands remain available when delivery is off."
     )
     local = _editable_endpoint(view.config)
@@ -487,9 +635,23 @@ def public_settings(view, *, language="en"):
                              "editor": "text", "choices": [], "placeholder":
                              "http://127.0.0.1:8080" if field == "baseUrl" else "model-id"})
     labels, help_text, task_labels = (LABELS, HELP, MODEL_LABELS) if german else (EN_LABELS, EN_HELP, EN_MODEL_LABELS)
-    labels = {**labels, "localInference.endpointUrl": "Lokale Adresse" if german else "Local address",
+    labels = {**labels, "timezone": "Zeitzone für Gespräche" if german else "Conversation time zone",
+              _EXCLUDES: "Notizen ausschließen" if german else "Exclude notes",
+              _REVIEW_ZONE: "Zeitzone der Morgenprüfung" if german else "Morning review time zone",
+              _EVENING_ZONE: "Zeitzone am Abend" if german else "Evening time zone",
+              "localInference.endpointUrl": "Lokale Adresse" if german else "Local address",
               "localInference.model": "Lokales Entscheidungsmodell" if german else "Local decision model"}
-    help_text = {**help_text, "localInference.endpointUrl": (
+    help_text = {**help_text, "timezone": (
+        "Bestimmt die Ortszeit für Nachrichten und Suchbegriffe wie gestern. Leer verwendet die Systemzeitzone. Die Notizprüfung hat einen eigenen Zeitplan."
+        if german else "Local time for messages and date searches like yesterday. Leave blank for system time. Note reviews have a separate schedule."),
+        _EXCLUDES: (
+        "Ein Muster pro Zeile, relativ zum Arbeitsbereich. Privat/** schließt den ganzen Ordner aus. Leeren entfernt die eigenen Ausnahmen."
+        if german else "Enter one workspace-relative pattern per line. Private/** excludes the entire folder. Clear the field to remove custom exclusions."),
+        _EVENING_ZONE: ("Verwendet ohne eigene Angabe die aktive Morgenprüfung oder die Profilzeitzone." if german
+                        else "Defaults to the active morning review time zone or the profile time zone."),
+        _REVIEW_ZONE: ("Ortszeit für den Zeitplan, z. B. Europe/Berlin oder UTC." if german
+                       else "Local time for the schedule, for example Europe/Berlin or UTC."),
+        "localInference.endpointUrl": (
         "Nur localhost oder Loopback mit Port. Keine Schlüssel eingeben. Der Dienst muss bereits laufen."
         if german else "Use localhost or a loopback address and port. Never enter keys here. The server must already be running."),
         "localInference.model": ("Modell-ID des lokalen Dienstes. Leer übernimmt dessen Standardmodell."
@@ -503,13 +665,19 @@ def public_settings(view, *, language="en"):
                       else {"off": "Off", "shadow": "Shadow mode", "on": "On"})
     experience_labels = {"": "Einzeleinstellungen oder Vorgabe" if german else "Individual settings or inherited level",
                          **{level: level.title() for level in LEVELS}}
-    choice_labels = {"experience.level": experience_labels, "capture.mode": capture_labels, "dailyConsolidation.decayMode": decay_labels,
+    choice_labels = {"merging.policy": ({"exact": "Exakt", "semantic": "Semantisch"} if german
+                                         else {"exact": "Exact", "semantic": "Semantic"}),
+                     "experience.level": experience_labels, "capture.mode": capture_labels, "dailyConsolidation.decayMode": decay_labels,
                      "emotion.temperament": temperament_labels, "recall.lexicalArm.mode": lexical_labels,
                      "recall.adaptiveWidth.mode": lexical_labels, "mediaSpace.capture.mode": lexical_labels,
                      "recall.decisionFilter.mode": lexical_labels, "mediaSpace.recall.mode": lexical_labels,
                      "decisionModel.provider": {"": "Bestehende Regeln" if german else "Existing rules", "auto": "Automatisch" if german else "Automatic", "jev": "Jev / TypeSafe",
                          "local": "Lokal" if german else "Local", "custom": "Eigener Dienst" if german else "Custom",
                          "off": lexical_labels["off"]}}
+    for period in ("morning", "evening"):
+        choice_labels[f"obsidianBridge.{period}Review.delivery"] = (
+            {"announce": "Im Privatchat ankündigen", "silent": "Still"} if german
+            else {"announce": "Announce privately", "silent": "Silent"})
     for setting in settings:
         key = setting["id"]
         task = key.removeprefix("model.")
@@ -521,6 +689,8 @@ def public_settings(view, *, language="en"):
         if key == "schicht15.knowledgeMaxTokens":
             setting["description"] = _knowledge_fallback_help(view, german) + "\n" + setting["description"]
         setting["choiceLabels"] = choice_labels.get(key, {})
+        if key in EXTENSIONS and type(setting["value"]) is bool:
+            setting["editor"] = "switch"
         governed = next((name for name, (_, path) in EXPERIENCE_FEATURES.items() if path == key), None)
         if governed is not None and level:
             setting["effectiveValue"] = permitted(view.config, view.agent_id, governed, setting["value"], promote=False)
@@ -537,6 +707,22 @@ def public_settings(view, *, language="en"):
                 notice = ("Modellvorschläge sind für dieses Profil gesperrt." if german
                           else "Model requests are blocked for this profile.")
                 setting["description"] = notice + "\n" + setting["description"]
+        elif key.startswith("obsidianBridge."):
+            setting["group"] = "Obsidian"
+            if key in {"obsidianBridge.morningReview.enabled", "obsidianBridge.eveningReview.enabled",
+                       "obsidianBridge.graphLinks.semanticDiscovery.enabled"}:
+                enabled = bool(resolved[key.split(".")[-2]])
+                if _get(view.config, key) is None and enabled:
+                    setting["value"] = True
+                    setting["inherited"] = True
+                    note = ("Aus der Stufe „Lebendig“ übernommen. Es wird keine Nachrichtenzustellung freigegeben."
+                            if german else "Inherited from the Alive level. This does not grant message delivery.")
+                    setting["description"] += " " + note
+                setting["effectiveValue"] = enabled
+                if setting["value"] and not enabled and (not level or level == "alive"):
+                    setting["pausedReason"] = "vault"
+        elif key.startswith("maintenance.compaction."):
+            setting["group"] = "Tabellenpflege" if german else "Table maintenance"
         elif key.startswith("criticalPush."):
             setting["group"] = "Kritische Hinweise" if german else "Critical reviews"
         elif key.startswith("skillWorkshop."):
@@ -549,7 +735,7 @@ def public_settings(view, *, language="en"):
             setting["group"] = "Wissen" if german else "Knowledge"
         elif key.startswith("model."):
             setting["group"] = "Aufgabenmodelle" if german else "Task models"
-        elif key in {"capture.mode", "autoCapture", "merging.enabled", "gc.enabled", "dailyConsolidation.decayMode"}:
+        elif key in {"capture.mode", "autoCapture", "merging.enabled", "merging.policy", "reminders.autoExtract", "gc.enabled", "dailyConsolidation.decayMode"}:
             setting["group"] = "Speicherung" if german else "Storage"
         elif key.startswith("emotion."):
             setting["group"] = "Emotion"
@@ -558,7 +744,12 @@ def public_settings(view, *, language="en"):
     return {"agentId": view.agent_id, "profile": view.profile,
             "jevCredentials": jev_credential_status(view.config, hermes_home=view.hermes_home),
             "revision": context_revision(view), "settings": settings,
-            "groupHelp": {review_group: review_help},
+            "groupHelp": {review_group: review_help,
+                          "Obsidian": ("Vorhandene Notizspiegel bleiben erhalten. Zum Beobachten den Arbeitsbereich und die Ordnerbeobachtung einschalten. Automatische Übernahme separat freigeben. „Lebendig“ kann Prüfungen für eingerichtete Vaults vorbereiten."
+                                       if german else "Existing note mirrors are preserved. To watch the vault, turn on the workspace and folder monitoring. Automatic imports require approval. Alive can prepare reviews for configured vaults."),
+                          ("Tabellenpflege" if german else "Table maintenance"): (
+                              "Bündelt kleine Dateien bei der täglichen Wartung. Alte Tabellenversionen können nach dem eingestellten Zeitraum entfallen. Erstelle vor der ersten Ausführung ein Backup."
+                              if german else "Daily maintenance combines small files. Old table versions can be removed after the retention period. Make a backup before the first run.")},
             "experience": {"level": level, "source": level_source},
             "activation": "unknown", "restartRequiredAfterSave": True,
             "notice": "Saved profile configuration. Running gateway activation is not inferred from this view."}
@@ -571,6 +762,28 @@ def validate_change(view, identifier, value):
         if plan["blocked"] or not plan["missing"]:
             raise ValidationError("media setup unavailable or already configured")
         return
+    if identifier == _EXCLUDES:
+        _exclude_lines(value)
+        return
+    if identifier == "timezone" and value == "":
+        return
+    if identifier in {_REVIEW_ZONE, _EVENING_ZONE, "timezone"}:
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+        if not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z0-9_+/-]{1,96}", value):
+            raise ValidationError("invalid review time zone")
+        try:
+            ZoneInfo(value)
+        except (ValueError, ZoneInfoNotFoundError):
+            raise ValidationError("unknown review time zone") from None
+        return
+    if identifier in _HOURS and _review_hour(view.config, identifier) is None:
+        raise ValidationError("unsupported schedule")
+    if identifier == "decisionModel.provider":
+        origin = _custom_mode(view.config)
+        if value == "custom" and not origin:
+            raise ValidationError("custom service needs a configured endpoint")
+        if value == "auto" and origin == "legacy":
+            raise ValidationError("select custom to keep the existing reminder service")
     if identifier in _LOCAL_FIELDS:
         if _editable_endpoint(view.config) is not None and _local_value(identifier, value):
             return
@@ -637,6 +850,12 @@ def save_setting(view, identifier, value, revision):
             scoped["captureChunking"] = value != "ganz"
             if value != "ganz":
                 scoped["captureChunkingMode"] = value
+        elif identifier == _EXCLUDES:
+            _put(scoped, identifier.split("."), _exclude_lines(value))
+        elif identifier in _HOURS:
+            _put(scoped, identifier.split("."), value)
+            if _get(view.config, identifier.rsplit(".", 1)[0] + ".cron") is not None:
+                _put(scoped, [*identifier.split(".")[:-1], "cron"], f"0 {value} * * *")
         elif identifier in _LOCAL_FIELDS:
             endpoint = {**_editable_endpoint(view.config), "id": "hermes-decision", _LOCAL_FIELDS[identifier]: value}
             _put(scoped, ["localInference", "endpoints"], [endpoint])
@@ -646,7 +865,8 @@ def save_setting(view, identifier, value, revision):
                 raise ValidationError("invalid decision configuration")
             decision.pop("provider", None)
         elif identifier == "schicht15.knowledgeMaxTokens":
-            _put(scoped, ["schicht15", "agents", view.agent_id, "knowledgeMaxTokens"], value)
+            key = option_key(_get(view.config, "schicht15.agents"), view.agent_id)
+            _put(scoped, ["schicht15", "agents", key, "knowledgeMaxTokens"], value)
         elif identifier in {"recall.decisionFilter.minConfidence", "skillWorkshop.autoApplyMinConfidence"}:
             _put(scoped, identifier.split("."), value / 100)
         elif identifier.startswith("mediaSpace."):
@@ -665,14 +885,15 @@ def save_setting(view, identifier, value, revision):
             if not isinstance(section, dict) or not isinstance(section.get("agents", {}), dict):
                 raise ValidationError("invalid experience settings")
             rows = section.setdefault("agents", {})
-            row = experience_row(view.agent_id)
+            row = option_key(_get(view.config, "experience.agents"), experience_row(view.agent_id))
             if value:
                 rows[row] = value
             else:
                 rows.pop(row, None)
         elif identifier.startswith("model."):
             # Sparse overrides keep inherited routes/credential rotation live.
-            _put(scoped, ["llmRouter", "agentModels", view.agent_id, identifier[6:]], value)
+            key = option_key(_get(view.config, "llmRouter.agentModels"), view.agent_id)
+            _put(scoped, ["llmRouter", "agentModels", key, identifier[6:]], value)
         else:
             parts = identifier.split(".")
             _put(scoped, parts, value)

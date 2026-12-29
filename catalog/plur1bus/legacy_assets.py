@@ -8,7 +8,8 @@ from pathlib import Path
 from typing import Any
 
 from .identity_migrate import ensure_hermes_identity, sanitize_hermes_context_files
-from .migration_owner import card_fields, mapped_owner
+from .migration_owner import card_fields, keep_wiki_identity, mapped_owner
+from .memory_kind import wiki_entry
 from .evidence_scope import consistent_owner
 from .validation import ValidationError
 
@@ -62,6 +63,15 @@ def stage_card_metadata(
         canonical = card_fields(row, source_agent, target_agent)
         metadata.update(canonical)
         metadata.setdefault("text", row.get("content", ""))
+        if wiki_entry(row):
+            keep_wiki_identity(row, metadata)
+            metadata["memoryKind"] = "wiki"
+            metadata.setdefault("type", row.get("memoryType") or "observation")
+            metadata["text"] = next((str(row[key]).strip() for key in ("content", "text", "memory", "summary")
+                                     if row.get(key)), "")
+            if metadata.get("origin") == "note":
+                metadata.setdefault("rawOrigin", metadata.pop("origin"))
+
         records.append({
             "id": id_map[original_id],
             "agentId": target_agent,

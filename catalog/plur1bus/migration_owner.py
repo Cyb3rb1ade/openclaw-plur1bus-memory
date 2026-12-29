@@ -6,6 +6,7 @@ import re
 from collections.abc import Mapping
 
 from .critical import is_confirmed
+from .memory_kind import wiki_entry
 from .namespaces import canonical_scope_binding, legacy_agent_private_scope_key
 from .tombstone import partition_cards_by_tombstone_guard
 from .validation import ValidationError, safe_agent_id
@@ -24,6 +25,9 @@ def mapped_owner(row, source_agent, target_agent, *, require_agent=False):
     for key in ("aclBindings", "visibility", "origin"):
         stamp = row.get(key)
         if stamp is not None and stamp != "":
+            if key == "origin" and stamp == "note" and wiki_entry(row):
+                # OpenClaw's Wiki emitter uses the literal "note" as a provenance label.
+                continue
             if key == "origin" and isinstance(stamp, str) and stamp in ("dm", "group"):
                 # OpenClaw stores this as chat provenance on memory rows. Neo
                 # may instead supply an ownership mapping under the same name.
@@ -88,6 +92,15 @@ def mapped_owner(row, source_agent, target_agent, *, require_agent=False):
     if identity("ownerKey") not in ("", source.owner_key):
         raise ValidationError("inconsistent migration owner key")
     return canonical_scope_binding(target_agent, **options)
+
+
+def keep_wiki_identity(row, card):
+    """Import human-only records without granting them ordinary memory privileges."""
+    if wiki_entry(row):
+        card["sourceRole"] = "wiki"
+        state = str(row.get("epistemicStatus") or "").strip().lower()
+        card["epistemicStatus"] = state if state in ("disputed", "invalidated") else "untrusted"
+    return card
 
 
 def card_fields(row, source_agent, target_agent):

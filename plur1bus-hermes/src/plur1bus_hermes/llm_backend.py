@@ -280,6 +280,9 @@ class InternalLlmBackend:
     def _request_json(self, request: Any, timeout: float, purpose: str) -> tuple[str, dict[str, Any]]:
         """Validate the live result before it can enter the exact cache."""
         content, usage = self._request_text(request, timeout)
+        if purpose == "light-dream":
+            from .light_dream import unfence
+            content = unfence(content)
         if not content.strip():
             raise EmptyLlmResponse("internal LLM returned an empty completion")
         try:

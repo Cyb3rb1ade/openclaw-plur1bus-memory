@@ -1,0 +1,27 @@
+# Hermes 7.29.7 recovery checks
+
+Reviewed OpenClaw changes from `v7.29.2` through `d3b9425038` against the native Python adapter at `4c479ba820`. The reference cases include `lib/snapshot/repeat-deletions.js`, `lib/tombstone.js`, `docs/reembedding.md`, the N57–58 duplicate tests, N63 provider and rollback tests, N65 interrupted-write tests and N66 registry tests.
+
+## Deletion and identity
+
+- Forget, correction and explicit sharing require one exact source in the current writer and the caller's scope. Before retiring the source, Hermes checks it again. An ambiguous result from the storage engine leaves a repairable intent. A repeat after a lost acknowledgement finishes the same recorded operation. New intents retain the physical route.
+- Registry reads check the agent, scope, file identity and corruption. Tail recovery preserves CRLF byte offsets, quarantines incomplete bytes and refuses malformed complete lines. A pending deletion blocks recapture of its text in its scope. Repair uses the active generation and requires an exact archived source and one matching deleted record.
+- New shared IDs include source agent and scope. A matching existing receipt retains its historical ID. Recall checks the source ledger for linked copies in each authorized pool. Old lexical rows without origin stamps cannot establish a private source. Sharing and reading are blocked while restore is unfinished.
+
+## Offline restore
+
+Preview verifies the explicit locations against the snapshot manifest and binds approval to checksums of the current roots. A missing or unreadable subtree cannot silently disappear from the inventory. Hermes combines deletion histories, retains current archives and destructive-operation logs, and can reconstruct a lost deletion record from matching audit and archive evidence. An unfinished intent needs an exact source that proves whether the write happened. Unverified or conflicting evidence stops restore.
+
+Before replacing any root, Hermes reconciles every staged data tree. Committed IDs, recorded lineage and earlier copies of the same normalized text are closed only for the matching agent and scope. A later recorded write of the same text survives. Matching metadata entries are removed from the working projection. Arrow readback verifies the remaining rows. Existing media stays current by default. Explicit media restores retain deletion and purge history even through an intermediate snapshot from before profile creation. They clear unfinished rebuild rows and retain current archives. Each prepared root has a digest in the transaction journal. Interrupted swaps resume under external guards with the old roots retained beside the originals.
+
+## Re-embedding
+
+The classic CLI now uses the same staged generation switch as setup, retaining the original directory and its metadata. The shared `card_ownership` validator joins cards and metadata by ID and checks explicit aliases and nested origin, ACL and visibility fields before inference. Duplicate IDs, including alternate UUID spellings, unbound metadata rows, contradictory ownership and conflicting deletion evidence stop the run. Sparse legacy rows may lack metadata. An original non-UUID card ID from workspace migration is accepted only when its documented migration mapping reproduces the current ID. The deletion check covers equivalent UUID spellings and the older private scope label. Deleted rows retain their lifecycle with neutral vectors and no transmission of deleted text. Durable checkpoints bind the source, target, model, cursor and float32 vectors. The pending write receipt covers the interval between database commit and progress acknowledgement. Preview checks stored progress without loading the encoder. Provider pauses expose only a category, counts and retry delay. The next explicit retry starts after the verified prefix.
+
+An active v1 generation can be previewed and migrated to v2. Unfinished v1 stages need a fresh plan because they lack the target vector receipt. Old stage directories remain available for inspection. Missing, retired or damaged generation pointers fail closed.
+
+## Verification and boundaries
+
+On local Python 3.12, 1,459 tests and 68 subtests passed across the combined recovery, retrieval, graph, controls, review, vault and migration suites. The 150 focused Wiki and staged recovery cases also passed separately. New failure-injection coverage lives in `test_deletion_7297.py`, `test_shared_deletion_7297.py`, `test_snapshot_recovery_7297.py` and `test_reembed_recovery_7297.py`. Tests used local disposable LanceDB and SQLite stores and deterministic encoders. The former explicit media rollback test now requires a surviving prior item while a deleted prior item remains absent. The multi-identity fixture creates a real second owner and a separate test covers contradictory stamps.
+
+Hermes retains its native offline procedure and explicit retry controls. There is no automatic provider wait under an exclusive lease, destructive cleanup, in-place repair of duplicate source IDs or separate online generation rollback. An interrupted v1 restore must be resolved with its original transaction format before upgrading. Recovery cannot infer a deletion after every trustworthy trace was destroyed. Old roots, archives and snapshot bundles remain private plaintext. No live profile, paid provider, Windows host, deployed package or user vault was exercised.

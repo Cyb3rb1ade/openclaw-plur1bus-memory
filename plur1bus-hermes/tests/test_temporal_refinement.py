@@ -84,7 +84,9 @@ class TemporalRefinementTests(unittest.TestCase):
         self.assertEqual(february_2024["end"], "2024-03-01T00:00:00+00:00")
         self.assertEqual(may["start"], "2026-05-01T00:00:00+00:00")
         self.assertEqual(may["end"], "2026-06-01T00:00:00+00:00")
-        self.assertIsNone(parse_temporal_range("im Dezember", now=self.now))
+        previous = parse_temporal_range("im Dezember", now=self.now)
+        self.assertEqual(previous["start"], "2025-12-01T00:00:00+00:00")
+        self.assertEqual(previous["end"], "2026-01-01T00:00:00+00:00")
 
     def test_previous_weekdays_and_bounded_standalone_years(self):
         monday = parse_temporal_range("am Montag", now=self.now)

@@ -57,7 +57,11 @@ def refine_patch(row: dict[str, Any], judgment: Any, now: int, *, flashbulb: boo
     raw = judgment.get("emotions")
     raw = raw if isinstance(raw, dict) else {}
     emotions = {name: max(0, min(1, raw[name])) if _number(raw.get(name)) else 0 for name in DIMENSIONS}
-    if dominant != "neutral":
+    # An explicitly neutral judgment or nonhuman source cannot trigger a
+    # flashbulb via stray scores. Preserve legacy intensity-only judgments.
+    if row.get("emotionAttributable") is False or ("dominant" in judgment and dominant == "neutral"):
+        dominant, intensity, emotions = "neutral", 0, {}
+    elif dominant != "neutral":
         emotions[dominant] = max(emotions[dominant], intensity)
     patch = {"importanceStatus": "final", "emotionStatus": "final", "emotionalValence": emotions,
              "emotionalDominant": dominant, "emotionalIntensity": intensity}

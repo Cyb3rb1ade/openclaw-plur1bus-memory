@@ -5,6 +5,7 @@ from collections import defaultdict
 from collections.abc import Mapping
 from concurrent.futures import TimeoutError as FutureTimeout
 
+from .recall_origins import additional_recall_rows
 from .valid_time import normalize_timestamp
 from .runtime_scheduler import AdmissionRejected
 
@@ -78,7 +79,10 @@ def find_recall_neighbors(rows, config, executor, search, allowed, recall_deadli
         LOGGER.debug("recall neighbor worker busy")
         return []
     try:
-        return future.result(timeout=max(0.0, deadline - time.monotonic()))
+        candidates = future.result(timeout=max(0.0, deadline - time.monotonic()))
+        if time.monotonic() >= deadline:
+            return []
+        return additional_recall_rows(rows, candidates)
     except FutureTimeout:
         future.cancel()
         LOGGER.debug("recall neighbor lookup timed out")

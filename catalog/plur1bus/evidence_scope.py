@@ -72,6 +72,29 @@ def consistent_owner(row: Mapping, expected: Mapping) -> bool:
     return True
 
 
+def exact_owner(row, selector, *, require_stamps=True):
+    """Require an exact actor. Only sparse outer rows may omit their nested proof."""
+    owner = selector.acl_bindings
+    if selector.own is not None or not consistent_owner(row, owner):
+        return False
+    kind = row.get("scope")
+    if kind not in (None, "") and (not isinstance(kind, str) or _SCOPES.get(kind, kind) != selector.scope_type):
+        return False
+    nested = row.get("aclBindings") or {}
+    if not isinstance(nested, Mapping):
+        return False
+    fields = (("userId", ("user", "ownerUser", "ownerUserId")), ("platform", ("ownerPlatform",)),
+              ("chatId", ("chat", "chatScope")), ("account", ("accountId",)))
+    if selector.scope_type == "agent-private":
+        fields += (("workspaceIdentity", ("workspace",)),)
+    for field, aliases in fields:
+        claims = [block.get(k) for block in (row, nested)
+                  for k in (field, *aliases) if block.get(k) not in (None, "")]
+        if (require_stamps and owner.get(field) and not claims) or any(value != owner.get(field) for value in claims):
+            return False
+    return True
+
+
 class Disputes:
     """IDs disputed in any chat of this agent, for a run that spans several chats."""
 

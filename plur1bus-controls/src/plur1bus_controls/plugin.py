@@ -10,6 +10,7 @@ import json
 import os
 import logging
 import weakref
+from contextlib import nullcontext
 from contextvars import ContextVar, copy_context
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -17,24 +18,30 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any
 
+from plur1bus_hermes.agent_options import option_row
 from plur1bus_hermes.domain import Plur1busDomain
 from plur1bus_hermes.provider import Plur1busMemoryProvider
 from plur1bus_hermes.runtime import Plur1busRuntime
-from plur1bus_hermes.skill_workshop import SkillWorkshop
+from plur1bus_hermes.skill_workshop import SkillWorkshop, review_projection
 from plur1bus_hermes.service import PLUR1BUS_SERVICE
 from plur1bus_hermes.critical_review import (
+    bind_critical_ref,
     build_preview,
     translate_reason,
     translate_source_role,
     translate_type,
 )
 from plur1bus_hermes.critical_reply_intent import parse_critical_reply_intent
+from plur1bus_hermes.critical_delivery import (
+    critical_id, delivery_fields, delivery_outcome, host_field, host_route, pending_reply_ids, routed_entries,
+)
+from plur1bus_hermes.writer_lock import writer_lock
 
 from .commands import CANONICAL_SUBCOMMANDS, build_command_table
 from .hooks import HookCollector
 from .service import PLUR1BUS_CONTROLS_CONTAINER
 from .request_context import RequestIdentity, current_identity, is_mutation_authorized
-from .command_parse import parse_correction
+from .command_parse import command_tokens
 from .confirmations import ConfirmationStore
 from .background_delivery import BackgroundDelivery
 from .telegram_reviews import TelegramReviews
@@ -162,44 +169,32 @@ class Plur1busControlsPlugin(TelegramReviews):
         append = getattr(domain, "_append_jsonl", None)
         if not callable(append):
             return
-        try:
-            entries = domain._read_jsonl(state_dir / "critical-push.jsonl")
-        except Exception as error:
-            LOGGER.warning("Cannot read critical delivery ledger: %s", type(error).__name__)
+        route = host_route(runtime, source, self._host_platform(source))
+        ids = {critical_id(item.get("id")) for item in criticals}
+        if "" in ids or len(ids) != len(criticals):
             return
-        # Append-only ledgers must be folded before adding routing metadata: the
-        # immediately preceding notification transition owns ``notifiedAt``.
-        latest: dict[str, dict[str, Any]] = {}
-        for entry in entries:
-            if not isinstance(entry, dict):
-                continue
-            memory_id = str(entry.get("id") or "")
-            if (
-                memory_id
-                and str(entry.get("agentId") or "") == str(runtime.agent_id)
-                and str(entry.get("scopeKey") or "") == str(runtime.scope_key)
-            ):
-                latest[memory_id] = entry
-        route = {
-            "deliveryMessageId": str(message_id),
-            "deliveryPlatform": self._host_platform(source),
-            "deliveryChatId": str(getattr(source, "chat_id", "") or ""),
-            "deliveryThreadId": str(getattr(source, "thread_id", "") or ""),
-            "deliveryAt": _utcnow(),
-        }
-        for item in criticals:
-            memory_id = str(item.get("id") or "")
-            if not memory_id:
-                continue
-            prior = latest.get(memory_id, item)
-            if str(prior.get("status") or "pending_review") != "pending_review":
-                continue
-            append(state_dir / "critical-push.jsonl", {
-                **prior, **route, "id": memory_id, "agentId": runtime.agent_id,
-                "scopeKey": runtime.scope_key,
-                "aclBindings": prior.get("aclBindings") or runtime.scope_binding.as_dict(),
-                "status": "pending_review",
-            })
+        with writer_lock(domain.data_dir) if hasattr(domain, "data_dir") else nullcontext():
+            try:
+                entries = routed_entries(domain, runtime, state_dir)
+            except (OSError, ValueError) as error:
+                LOGGER.warning("Cannot read critical delivery ledger: %s", type(error).__name__)
+                return
+            latest = {critical_id(row["id"]): row for row in entries}
+            for item in criticals:
+                memory_id = critical_id(item["id"])
+                prior = latest.get(memory_id, item)
+                if prior.get("status") != "pending_review" or prior.get("deliveryMessageId"):
+                    continue
+                if item.get("deliveryAttempt") and item["deliveryAttempt"] != prior.get("deliveryAttempt"):
+                    continue
+                if hasattr(domain, "data_dir") and not prior.get("notifiedAt"):
+                    continue
+                append(state_dir / "critical-push.jsonl", {
+                    **delivery_fields(prior), **route, "id": memory_id, "agentId": runtime.agent_id,
+                    "scopeKey": runtime.scope_key, "aclBindings": runtime.scope_binding.as_dict(),
+                    "deliveryMessageId": str(message_id), "deliveryAt": _utcnow(),
+                    "deliveryCount": len(ids), "status": "pending_review",
+                })
 
     def _apply_trusted_critical_reply(self, event: Any, runtime: Any, identity: RequestIdentity) -> None:
         """Apply only an explicit reply tied to this scope's recorded host message ID."""
@@ -207,55 +202,24 @@ class Plur1busControlsPlugin(TelegramReviews):
         source = getattr(event, "source", None)
         if not reply_to or source is None or getattr(event, "reply_to_is_own_message", False) is not True:
             return
-        if not is_mutation_authorized(getattr(runtime, "config", {}), identity):
+        if not self._is_private_owner_route(source, runtime, identity):
             return
-        # The source and the independently resolved identity must describe the
-        # same host route; neither quoted text nor a caller-provided route is
-        # authority for a critical transition.
-        if (
-            self._host_platform(source) != str(identity.platform)
-            or str(getattr(source, "chat_id", "") or "") != str(identity.chat_id)
-            or str(getattr(source, "thread_id", "") or "") != str(identity.thread_id or "")
-        ):
-            return
-        intent = parse_critical_reply_intent(getattr(event, "text", ""))
-        if intent is None:
+        text = getattr(event, "text", "")
+        if parse_critical_reply_intent(text) is None:
             return
         domain = runtime._domain
         scope_kwargs = self._scope_kwargs(runtime)
         selector = domain._scope_selector(**scope_kwargs)
         state_dir = domain._scope_state_dir(selector)
         try:
-            entries = domain._read_jsonl(state_dir / "critical-push.jsonl")
-        except Exception as error:
+            entries = routed_entries(domain, runtime, state_dir)
+            route = host_route(runtime, source, self._host_platform(source))
+            matches = pending_reply_ids(entries, reply_to, route, runtime.agent_id)
+        except (OSError, ValueError) as error:
             LOGGER.warning("Cannot read critical reply ledger: %s", type(error).__name__)
             return
-        platform = self._host_platform(source)
-        chat_id = str(getattr(source, "chat_id", "") or "")
-        thread_id = str(getattr(source, "thread_id", "") or "")
-        latest: dict[str, dict[str, Any]] = {}
-        for entry in entries:
-            if not isinstance(entry, dict):
-                continue
-            memory_id = str(entry.get("id") or "")
-            if (
-                memory_id
-                and str(entry.get("agentId") or "") == runtime.agent_id
-                and str(entry.get("scopeKey") or "") == runtime.scope_key
-            ):
-                latest[memory_id] = entry
-        matches: dict[str, dict[str, Any]] = {}
-        for memory_id, entry in latest.items():
-            if (
-                entry.get("status") != "pending_review"
-                or str(entry.get("deliveryMessageId") or "") != reply_to
-                or str(entry.get("deliveryPlatform") or "") != platform
-                or str(entry.get("deliveryChatId") or "") != chat_id
-                or str(entry.get("deliveryThreadId") or "") != thread_id
-            ):
-                continue
-            matches[memory_id] = entry
-        if not matches or (len(matches) > 1 and intent.get("all") is not True):
+        intent = parse_critical_reply_intent(text, len(matches))
+        if not matches or intent is None or (len(matches) > 1 and not intent["all"]):
             return
         feedback = "useful" if intent["action"] == "accept" else "incorrect"
         for memory_id in matches:
@@ -362,6 +326,7 @@ class Plur1busControlsPlugin(TelegramReviews):
             source = getattr(event, "source", None)
             if self._background_enabled(runtime) and source is not None:
                 source_snapshot = self._source_snapshot(source)
+                pickup = self._morning_pickup(gateway, source, runtime)
                 try:
                     gateway_ref = weakref.ref(gateway)
                 except TypeError:
@@ -385,6 +350,8 @@ class Plur1busControlsPlugin(TelegramReviews):
                     await self._deliver_once(
                         route_key, SimpleNamespace(source=source_snapshot), live_gateway, current, identity
                     )
+                    if pickup:
+                        await pickup(live_gateway)
 
                 self._background.register(route_key, tick)
             else:
@@ -422,17 +389,27 @@ class Plur1busControlsPlugin(TelegramReviews):
             return False
         if source is None:
             return False
-        if (
-            Plur1busControlsPlugin._host_platform(source) != str(identity.platform)
-            or str(getattr(source, "chat_id", "") or "") != str(identity.chat_id)
-            or str(getattr(source, "thread_id", "") or "") != str(identity.thread_id or "")
-        ):
+        try:
+            route = host_route(runtime, source, Plur1busControlsPlugin._host_platform(source))
+            profile = host_field(source, "profile", "agent_id", "agentId")
+        except ValueError:
+            return False
+        if (not route["deliveryPlatform"] or not route["deliveryChatId"]
+                or route["deliveryPlatform"] != str(identity.platform)
+                or route["deliveryChatId"] != str(identity.chat_id)
+                or route["deliveryThreadId"] != str(identity.thread_id or "")
+                or route["deliveryAccount"] != str(identity.account or "")
+                or route["deliveryUserId"] not in ("", str(identity.user_id))
+                or profile not in ("", route["deliveryProfile"])):
             return False
         binding = getattr(runtime, "scope_binding", None)
         if (
             binding is None
             or getattr(binding, "scope_type", None) != "agent-private"
             or str(getattr(binding, "agent_id", "") or "") != str(getattr(runtime, "agent_id", "") or "")
+            or any(getattr(binding, key, "") and getattr(binding, key) != getattr(identity, key)
+                   for key in ("platform", "user_id", "chat_id", "account"))
+            or getattr(binding, "workspace_identity", "") not in ("", identity.workspace_id)
         ):
             return False
         profile = runtime.config.get("_hermesProfile") or getattr(runtime, "agent_id", "")
@@ -516,16 +493,14 @@ class Plur1busControlsPlugin(TelegramReviews):
             if thread_id:
                 metadata["thread_id"] = thread_id
             result = await adapter.send(str(source.chat_id), "\n\n".join(lines), metadata=metadata or None)
-            if isinstance(result, dict):
-                success = result.get("success", False)
-                message_id = result.get("message_id")
-            else:
-                success = getattr(result, "success", False)
-                message_id = getattr(result, "message_id", None)
-            if success:
+            message_id = result.get("message_id") if isinstance(result, dict) else getattr(result, "message_id", None)
+            outcome = delivery_outcome(result)
+            if outcome == "sent":
                 await self._delivery_step(
                     runtime, self._mark_delivery, runtime, source, str(message_id or ""), reminders, criticals, proactive
                 )
+            else:
+                await self._delivery_step(runtime, self._mark_undelivered, runtime, reminders, criticals, outcome)
         finally:
             self._shutdown_runtime(runtime)
 
@@ -541,63 +516,45 @@ class Plur1busControlsPlugin(TelegramReviews):
     def _pending_delivery(self, runtime, private_owner_route):
         domain = runtime._domain
         scope_kwargs = self._scope_kwargs(runtime)
-        reminders = domain.due_reminders(**scope_kwargs)
+        reminders = [item for item in domain.due_reminders(**scope_kwargs)
+                     if private_owner_route or not item.get("private")]
         # Critical content is eligible for a preview only on the direct,
-        # authenticated owner route. Keep unrelated reminder/proactive
-        # delivery behavior unchanged for other authorized routes.
-        pending_criticals = (
-            domain.critical_items("pending_review", **scope_kwargs)
-            if private_owner_route
-            else []
-        )
-        # ``critical_items`` intentionally projects cards, not delivery
-        # metadata. Fold the scoped append-only ledger here so a successful
-        # prior delivery is never re-notified merely because its card stays
-        # pending for a human decision.
-        notified_ids: set[str] = set()
-        ledger_api = all(callable(getattr(domain, name, None)) for name in (
-            "_scope_selector", "_scope_state_dir", "_read_jsonl",
-        ))
-        if ledger_api:
+        # authenticated owner route. The same gate protects user-derived
+        # proactive messages, independently of reminder policy.
+        criticals = []
+        if private_owner_route:
             try:
-                selector = domain._scope_selector(**scope_kwargs)
-                state_dir = domain._scope_state_dir(selector)
-                latest: dict[str, dict[str, Any]] = {}
-                for entry in domain._read_jsonl(state_dir / "critical-push.jsonl"):
-                    if not isinstance(entry, dict):
-                        continue
-                    memory_id = str(entry.get("id") or "")
-                    if (
-                        memory_id
-                        and str(entry.get("agentId") or "") == str(runtime.agent_id)
-                        and str(entry.get("scopeKey") or "") == str(runtime.scope_key)
-                    ):
-                        latest[memory_id] = entry
-                notified_ids = {
-                    memory_id for memory_id, entry in latest.items()
-                    if entry.get("status") == "pending_review" and entry.get("notifiedAt")
-                }
+                reserve = getattr(domain, "reserve_critical_notifications", None)
+                if callable(reserve):
+                    criticals = reserve(**scope_kwargs)
+                else:
+                    # Older host shims expose a card projection only.
+                    criticals = [item for item in domain.critical_items("pending_review", **scope_kwargs)
+                                 if not item.get("notifiedAt")]
+                    limiter = getattr(domain, "limit_critical_notifications", None)
+                    if criticals and callable(limiter):
+                        criticals = limiter(criticals, **scope_kwargs)
             except Exception as error:
-                # The domain remains authoritative for pending cards; degrade to
-                # its legacy projection if its ledger cannot be read.
-                LOGGER.warning("Cannot read critical notification ledger: %s", type(error).__name__)
-        criticals = [
-            item for item in pending_criticals
-            if str(item.get("id") or "") not in notified_ids
-            and not item.get("notifiedAt")
-        ]
-        limiter = getattr(domain, "limit_critical_notifications", None)
-        if criticals and callable(limiter):
-            criticals = limiter(criticals, **scope_kwargs)
+                LOGGER.warning("Critical delivery unavailable (%s)", type(error).__name__)
+                criticals = []
         binding = getattr(runtime, "scope_binding", None)
         proactive = (
             domain.proactive_messages()
-            if getattr(binding, "scope_type", "agent-private") == "agent-private"
+            if private_owner_route and getattr(binding, "scope_type", None) == "agent-private"
             else []
         )
+        reserve = getattr(domain, "reserve_reminder_delivery", None)
+        if reminders and callable(reserve):
+            claimed = []
+            for item in reminders:
+                ticket = reserve(str(item["id"]), item.get("reminderKey"), **scope_kwargs)
+                if ticket.get("reserved"):
+                    claimed.append({**item, "attemptId": ticket["attemptId"], "text": ticket["text"]})
+            reminders = claimed
         if not reminders and not criticals and not proactive:
             return
-        ref_map = domain.critical_reference_map(**scope_kwargs) if criticals else {}
+        ref_map = (domain.critical_reference_map(**scope_kwargs)
+                   if any(not item.get("shortRef") for item in criticals) else {})
         lines = []
         if reminders:
             lines.append("PLUR1BUS reminders:")
@@ -609,21 +566,98 @@ class Plur1busControlsPlugin(TelegramReviews):
             for item in criticals:
                 ref = str(item.get("shortRef") or ref_map.get(str(item["id"]), ""))
                 lines.append(self._render_critical_message(
-                    item, ref, hide_types=self._critical_hide_types(runtime)
+                    item, bind_critical_ref(item["id"], ref), hide_types=self._critical_hide_types(runtime)
                 ))
         if proactive:
             lines.extend(str(item.get("text") or "") for item in proactive)
         return lines, reminders, criticals, proactive
 
+    def _mark_undelivered(self, runtime, reminders, criticals, outcome):
+        """Only a known negative outcome authorizes a new delivery attempt."""
+        domain = runtime._domain
+        scope_kwargs = self._scope_kwargs(runtime)
+        if outcome == "not_sent":
+            for reminder in reminders:
+                if reminder.get("attemptId"):
+                    domain.release_reminder_delivery(
+                        str(reminder["id"]), reminder["reminderKey"], reminder["attemptId"], **scope_kwargs
+                    )
+        if criticals and callable(getattr(domain, "settle_critical_attempt", None)):
+            domain.settle_critical_attempt(criticals, outcome, **scope_kwargs)
+
     def _mark_delivery(self, runtime, source, result_id, reminders, criticals, proactive):
         domain = runtime._domain
         scope_kwargs = self._scope_kwargs(runtime)
         for reminder in reminders:
-            domain.update_reminder(str(reminder["id"]), "present", **scope_kwargs)
-        domain.mark_criticals_notified([str(item["id"]) for item in criticals], **scope_kwargs)
-        if result_id:
-            self._record_critical_delivery(domain, runtime, criticals, source, result_id)
+            receipt = ({"expected_key": reminder["reminderKey"], "attempt_id": reminder["attemptId"]}
+                       if reminder.get("attemptId") else {})
+            domain.update_reminder(str(reminder["id"]), "present", **receipt, **scope_kwargs)
+        if criticals:
+            attempt = criticals[0].get("deliveryAttempt")
+            delivery_kwargs = {"attempt_id": attempt} if attempt else {}
+            domain.mark_criticals_notified([str(item["id"]) for item in criticals], **delivery_kwargs, **scope_kwargs)
+            if result_id:
+                self._record_critical_delivery(domain, runtime, criticals, source, result_id)
         domain.mark_proactive_sent([str(item["id"]) for item in proactive])
+
+    @staticmethod
+    def _private_reminder_owner(runtime, identity: RequestIdentity | None) -> bool:
+        """Only the same admitted direct route (or explicitly trusted CLI) may see suggestions."""
+        if not is_mutation_authorized(runtime.config, identity):
+            return False
+        if identity is None:
+            return True
+        binding = getattr(runtime, "scope_binding", None)
+        profile = str(runtime.config.get("_hermesProfile") or getattr(runtime, "agent_id", ""))
+        return bool(
+            binding and identity.chat_type.lower() in {"private", "direct", "dm"}
+            and identity.user_id and identity.chat_id and identity.platform
+            and getattr(binding, "scope_type", "") == "agent-private"
+            and getattr(binding, "agent_id", "") == getattr(runtime, "agent_id", None)
+            and getattr(binding, "platform", "") == identity.platform
+            and getattr(binding, "user_id", "") == identity.user_id
+            and getattr(binding, "chat_id", "") == identity.chat_id
+            and getattr(binding, "account", "") == identity.account
+            and identity.profile in ("", profile)
+        )
+
+    @staticmethod
+    def _skill_denial(config):
+        message = ("Die Skill-Werkstatt ist nur im autorisierten Privatchat verfügbar."
+                   if config.get("language") == "de" else
+                   "The Skill Workshop requires an authorized private chat.")
+        return json.dumps({"status": "denied", "reason": "private-owner-required", "message": message},
+                          ensure_ascii=False)
+
+    @staticmethod
+    def _private_skill_owner(runtime, identity, agent):
+        """Bind all Skill Workshop reads and decisions to the admitted private route."""
+        if not is_mutation_authorized(runtime.config, identity):
+            return False
+        if identity is None:
+            return True
+        binding = getattr(runtime, "scope_binding", None)
+        if (not binding or identity.role_authorized is not True
+                or identity.chat_type.lower() not in ("private", "dm", "direct")
+                or not identity.chat_id or not identity.user_id or not identity.platform):
+            return False
+        config = runtime.config
+        profile = config.get("_hermesProfile") or getattr(runtime, "agent_id", None) or agent
+        aliases = config.get("agentAliases") or {}
+        if not isinstance(aliases, dict) or profile != identity.profile:
+            return False
+        expected = aliases.get(profile, profile)
+        if (getattr(runtime, "agent_id", expected) != expected
+                or getattr(binding, "agent_id", expected) != expected):
+            return False
+        for settings in (config, config.get("controls") or {}, config.get("security") or {}):
+            users, chats = settings.get("allowedUserIds") or [], settings.get("allowedChatIds") or []
+            if ((users or chats) and (identity.user_id not in {str(v) for v in users}
+                                     or chats and identity.chat_id not in {str(v) for v in chats})):
+                return False
+        return (all(not getattr(binding, key, "") or getattr(binding, key) == getattr(identity, key)
+                    for key in ("platform", "chat_id", "user_id", "account"))
+                and getattr(binding, "workspace_identity", "") in ("", identity.workspace_id))
 
     @staticmethod
     def _merge_session(identity: RequestIdentity | None) -> str:
@@ -650,11 +684,18 @@ class Plur1busControlsPlugin(TelegramReviews):
 
     def handle_command(self, raw_args: str = "") -> str:
         """Handle canonical PLUR1BUS operations through the Python domain runtime."""
+        raw = raw_args.split(None, 1)
+        if raw and raw[0].casefold() == "wiki":
+            from .wiki_control import handle_wiki
+            return handle_wiki(self, raw[1] if len(raw) > 1 else "")
         try:
-            tokens = shlex.split(raw_args)
+            tokens = command_tokens(raw_args)
         except ValueError:
             return "PLUR1BUS: invalid command syntax."
         command = tokens[0].lower() if tokens else "status"
+        if command == "wiki":
+            # Quoted or escaped command names did not match the literal human command above.
+            return json.dumps({"status": "denied"})
         confirmation_nonce = None
         if "--confirm" in tokens:
             index = tokens.index("--confirm")
@@ -664,7 +705,10 @@ class Plur1busControlsPlugin(TelegramReviews):
             del tokens[index:index + 2]
         if command not in CANONICAL_SUBCOMMANDS:
             return "PLUR1BUS commands: " + ", ".join(CANONICAL_SUBCOMMANDS)
-        if command in {"review-op", "curation", "yes", "no", "ja", "nein"}:
+        private_workspace_review = (command == "obsidian" and len(tokens) >= 2
+                                    and tokens[1] in {"morning-review", "evening-review"}
+                                    and (self._review_actor.get() is not None or current_identity() is not None))
+        if private_workspace_review or command in {"review-op", "curation", "yes", "no", "ja", "nein", "review", "evening"}:
             if confirmation_nonce is not None or "--agent" in tokens:
                 return "PLUR1BUS: private review unavailable."
             return self._handle_review_command(command, tokens[1:])
@@ -672,13 +716,29 @@ class Plur1busControlsPlugin(TelegramReviews):
         try:
             agent, arguments = self._agent_and_arguments(tokens[1:])
             identity = current_identity()
+            if command in {"memory", "forget", "correct"}:
+                if tokens.count("--agent") > 1 or "--confirm" in tokens:
+                    return json.dumps({"status": "invalid", "reason": "duplicate-selector"})
+                if identity is not None:
+                    if "--agent" in tokens and (not identity.profile or agent != identity.profile):
+                        return json.dumps({"status": "denied", "reason": "foreign-agent"})
+                    agent = identity.profile or agent
+            if command == "skills":
+                if identity is not None and "--agent" in tokens:
+                    return self._skill_denial(self.config)
+                if identity is not None and identity.profile:
+                    agent = identity.profile
+                if arguments:
+                    arguments[0] = arguments[0].lower()
             runtime = (
                 self._runtime(agent, identity)
                 if identity is not None
                 else self._runtime(agent)
             )
+            if command == "skills" and not self._private_skill_owner(runtime, identity, agent):
+                return self._skill_denial(runtime.config)
             domain = runtime._domain
-            table, _ = runtime._table(create=False)
+            table, _ = runtime._table(create=False) if command != "skills" else (None, False)
             scope_kwargs = self._scope_kwargs(runtime)
             controls_config = runtime.config.get("controls") or {}
             mutating_command = command in {
@@ -699,6 +759,10 @@ class Plur1busControlsPlugin(TelegramReviews):
                 command == "skills" and bool(arguments)
                 and arguments[0] in {"mine", "approve", "publish", "reject", "withdraw", "benefit-backfill"}
             )
+            if command == "reminders" and arguments and arguments[0] in {"confirm", "cancel-proposal"}:
+                if not self._private_reminder_owner(runtime, identity):
+                    return json.dumps({"status": "denied", "reason": "private-owner-required"})
+                mutating_command = True
             if mutating_command and not is_mutation_authorized(
                 runtime.config, current_identity()
             ):
@@ -710,9 +774,11 @@ class Plur1busControlsPlugin(TelegramReviews):
                         "controls.allowedUserIds, or opt in for trusted local CLI."
                     ),
                 }, ensure_ascii=False)
+            if command in {"correct", "forget"}:
+                from .memory_edits import handle_edit
+                return json.dumps(handle_edit(runtime, self._confirmations, identity, command,
+                                              arguments, confirmation_nonce), ensure_ascii=False)
             confirmation_commands = {
-                "forget",
-                "correct",
                 "share",
                 "setup",
                 "enable",
@@ -729,23 +795,37 @@ class Plur1busControlsPlugin(TelegramReviews):
                 command in {"knowledge", "persona", "merge"} and bool(arguments)
                 and arguments[0] in {"confirm", "seed", "evolve", "apply", "repair"}
             ) or (
-                command == "reminders" and bool(arguments) and arguments[0] == "confirm"
+                command == "reminders" and bool(arguments) and arguments[0] in {"confirm", "cancel-proposal"}
             ) or (
                 command == "obsidian" and len(arguments) == 2 and arguments[0] == "sync"
             )
+            suggestion = None
             if (
                 mutating_command
                 and requires_confirmation
                 and identity is not None
             ):
+                confirmation_args = arguments
+                if command == "skills":
+                    confirmation_args = [agent, identity.platform, identity.profile, identity.account,
+                                         identity.thread_id, json.dumps(scope_kwargs, sort_keys=True), *arguments]
+                if command == "reminders":
+                    if arguments[0] in {"confirm", "cancel-proposal"} and len(arguments) >= 2:
+                        suggestion = next((item for item in domain.pending_reminder_proposals(**scope_kwargs)
+                                           if item["proposalId"] == arguments[1]), None)
+                        if suggestion is None:
+                            return json.dumps({"status": "denied", "reason": "proposal-not-found"})
+                    confirmation_args = [agent, identity.platform, identity.profile, identity.account,
+                                         identity.thread_id, json.dumps(scope_kwargs, sort_keys=True),
+                                         json.dumps(suggestion, sort_keys=True), *arguments]
                 if not confirmation_nonce or not self._confirmations.consume(
                     confirmation_nonce,
                     command,
-                    arguments,
+                    confirmation_args,
                     identity,
                 ):
                     nonce = self._confirmations.issue(
-                        command, arguments, identity
+                        command, confirmation_args, identity
                     )
                     confirmation = {
                         "status": "confirmation_required",
@@ -757,11 +837,24 @@ class Plur1busControlsPlugin(TelegramReviews):
                         ),
                         "expiresInSeconds": self._confirmations.ttl_seconds,
                     }
-                    if command == "skills" and arguments and arguments[0] == "publish":
-                        confirmation["warning"] = (
-                            "Published Hermes skills are profile-global and accessible to "
-                            "Hermes profile agents; they are not protected by a PLUR1BUS agent ACL."
+                    if command == "reminders":
+                        confirmation["confirmWith"] = "/plur1bus " + shlex.join([*tokens, "--confirm", nonce])
+                        if suggestion is not None:
+                            confirmation["proposal"] = suggestion
+                    if command == "skills":
+                        german = runtime.config.get("language") == "de"
+                        confirmation["message"] = (
+                            "Bestätige den Skill-Befehl erst nach der Prüfung."
+                            if german else "Confirm the skill command after reviewing it."
                         )
+                        if arguments and arguments[0] == "publish":
+                            confirmation["warning"] = (
+                                "Alle Agenten in diesem Hermes-Profil können den veröffentlichten Skill lesen. "
+                                "Die PLUR1BUS-Zugriffsregeln für einzelne Agenten gelten hier nicht."
+                                if german else
+                                "Published Hermes skills are profile-global. All agents in this profile can "
+                                "read them regardless of the PLUR1BUS agent ACL."
+                            )
                     return json.dumps(confirmation, ensure_ascii=False)
             if command in {"setup", "enable", "disable"} and (
                 runtime.config.get("security") or {}
@@ -832,24 +925,6 @@ class Plur1busControlsPlugin(TelegramReviews):
                 return runtime.recall(
                     " ".join(query_parts), explain=explain
                 ) or "No matching PLUR1BUS memories."
-            if command == "forget":
-                if not arguments:
-                    return "Usage: /plur1bus forget [--agent ID] MEMORY_ID|TEXT"
-                memory_id = runtime.resolve_memory_id(" ".join(arguments))
-                if memory_id is None:
-                    return json.dumps({"archived": False, "reason": "no-confident-match"})
-                return json.dumps({"archived": runtime.forget(memory_id), "id": memory_id})
-            if command == "correct":
-                parsed = parse_correction(arguments)
-                if parsed is None:
-                    return "Usage: /plur1bus correct [--agent ID] OLD zu|→|-> NEW"
-                reference, replacement = parsed
-                memory_id = runtime.resolve_memory_id(reference)
-                if memory_id is None:
-                    return json.dumps({"corrected": False, "reason": "no-confident-match"})
-                accepted = runtime.correct_async(memory_id, replacement, "plur1bus-command")
-                runtime.flush()
-                return json.dumps({"corrected": accepted, "archivedId": memory_id})
             if command == "feedback":
                 if len(arguments) < 2:
                     return "Usage: /plur1bus feedback [--agent ID] MEMORY_ID useful|irrelevant|incorrect"
@@ -912,13 +987,9 @@ class Plur1busControlsPlugin(TelegramReviews):
                 )
             if command == "critical":
                 if not arguments:
-                    pending = domain.critical_items(**scope_kwargs)
-                    ref_map = domain.critical_reference_map(**scope_kwargs)
+                    pending = domain.critical_items(include_suppressed=True, **scope_kwargs)
                     items = [
-                        self._public_critical_item(
-                            item,
-                            str(item.get("shortRef") or ref_map.get(str(item["id"]), "")),
-                        )
+                        self._public_critical_item(item, bind_critical_ref(item["id"], item["shortRef"]))
                         for item in pending
                     ]
                     return json.dumps({"pending": items}, ensure_ascii=False, indent=2)
@@ -1020,6 +1091,10 @@ class Plur1busControlsPlugin(TelegramReviews):
                 return json.dumps(result, indent=2)
             if command == "reminders":
                 if arguments:
+                    if arguments[0] == "cancel-proposal":
+                        if len(arguments) != 2:
+                            return "Usage: /plur1bus reminders cancel-proposal PROPOSAL_ID"
+                        return json.dumps(domain.cancel_reminder_proposal(arguments[1], expected=suggestion, **scope_kwargs))
                     if arguments[0] == "create":
                         if len(arguments) < 3:
                             return (
@@ -1044,7 +1119,7 @@ class Plur1busControlsPlugin(TelegramReviews):
                             )
                         return json.dumps(
                             domain.confirm_reminder_proposal(
-                                arguments[1], arguments[2], **scope_kwargs
+                                arguments[1], arguments[2], expected=suggestion, **scope_kwargs
                             ),
                             ensure_ascii=False,
                             indent=2,
@@ -1053,7 +1128,7 @@ class Plur1busControlsPlugin(TelegramReviews):
                         return (
                             "Usage: /plur1bus reminders [--agent ID] "
                             "create MEMORY_ID ABSOLUTE_ISO_TIME [TEXT]|confirm PROPOSAL_ID MEMORY_ID|"
-                            "acknowledge|cancel MEMORY_ID"
+                            "cancel-proposal PROPOSAL_ID|acknowledge|cancel MEMORY_ID"
                         )
                     return json.dumps(
                         domain.update_reminder(
@@ -1062,7 +1137,16 @@ class Plur1busControlsPlugin(TelegramReviews):
                         ensure_ascii=False,
                         indent=2,
                     )
-                return json.dumps({"due": domain.due_reminders(**scope_kwargs)}, ensure_ascii=False, indent=2)
+                owner = self._private_reminder_owner(runtime, identity)
+                result = {"due": [
+                    {key: value for key, value in item.items() if key not in {"reminderKey", "private"}}
+                    for item in domain.due_reminders(**scope_kwargs)
+                    if owner or not item.get("private")
+                ]}
+                if owner and callable(getattr(domain, "pending_reminder_proposals", None)):
+                    result["pending"] = domain.pending_reminder_proposals(**scope_kwargs)
+                    result["deliveryUnknown"] = domain.uncertain_reminders(**scope_kwargs)
+                return json.dumps(result, ensure_ascii=False, indent=2)
             if command == "knowledge":
                 # A bare command must be observational. Proposal generation is
                 # a persisted mutation and therefore requires the explicit
@@ -1150,9 +1234,16 @@ class Plur1busControlsPlugin(TelegramReviews):
                 return "Usage: /plur1bus merge [--agent ID] list|propose TEXT|repair PROPOSAL_ID REVISION|apply PROPOSAL_ID REVISION"
             if command == "skills":
                 workshop = SkillWorkshop(runtime)
-                if not arguments or arguments[0] == "list":
-                    return json.dumps({"proposals": workshop.list()}, ensure_ascii=False, indent=2)
+                workshop.actor = "human" if identity is not None else "operator"
+                if not arguments or len(arguments) == 1 and arguments[0] in ("list", "review"):
+                    proposals = workshop.list(hermes_home=self._hermes_home())
+                    if arguments and arguments[0] == "review":
+                        proposals = [item for item in proposals if item.get("status") in ("pending_review", "approved")
+                                     or item.get("activationPartial")]
+                    return json.dumps({"proposals": proposals}, ensure_ascii=False, indent=2)
                 action = arguments[0]
+                if action == "mine" and arguments[1:] == ["--dry-run"]:
+                    return json.dumps(workshop.mine(dry_run=True), ensure_ascii=False, indent=2)
                 if action == "mine" and len(arguments) == 1:
                     return json.dumps(workshop.mine(hermes_home=self._hermes_home()), ensure_ascii=False, indent=2)
                 if action == "benefit-backfill" and len(arguments) in {1, 2}:
@@ -1161,9 +1252,12 @@ class Plur1busControlsPlugin(TelegramReviews):
                 if action == "reject" and len(arguments) == 3:
                     return json.dumps(workshop.reject(arguments[1], arguments[2]), ensure_ascii=False, indent=2)
                 if action == "withdraw" and len(arguments) == 3:
-                    return json.dumps(workshop.withdraw(arguments[1], arguments[2], self._hermes_home()), ensure_ascii=False, indent=2)
-                if action == "show" and len(arguments) == 2:
-                    return json.dumps(workshop.inspect(arguments[1]), ensure_ascii=False, indent=2)
+                    result = workshop.withdraw(arguments[1], arguments[2], self._hermes_home())
+                    result.pop("archivePath", None)
+                    return json.dumps(result, ensure_ascii=False, indent=2)
+                if action in ("show", "review") and len(arguments) == 2:
+                    item = workshop.inspect(arguments[1], hermes_home=self._hermes_home())
+                    return json.dumps(review_projection(item), ensure_ascii=False, indent=2)
                 if action == "approve" and len(arguments) == 3:
                     return json.dumps(
                         workshop.approve(arguments[1], arguments[2]),
@@ -1177,8 +1271,9 @@ class Plur1busControlsPlugin(TelegramReviews):
                         ),
                         ensure_ascii=False, indent=2,
                     )
+                usage = "Verwendung" if runtime.config.get("language") == "de" else "Usage"
                 return (
-                    "Usage: /plur1bus skills [--agent ID] list|mine|show PROPOSAL_ID|"
+                    f"{usage}: /plur1bus skills list|review [PROPOSAL_ID]|mine [--dry-run]|show PROPOSAL_ID|"
                     "approve PROPOSAL_ID REVISION|publish PROPOSAL_ID REVISION|"
                     "reject PROPOSAL_ID REVISION|withdraw PROPOSAL_ID REVISION|benefit-backfill [LIMIT]"
                 )
@@ -1201,6 +1296,13 @@ class Plur1busControlsPlugin(TelegramReviews):
                 return "Use plur1bus-hermes-workspace-migrate with a read-only snapshot; dry-run is the default."
             return f"PLUR1BUS `{command}` is not supported."
         except Exception as error:
+            if command == "skills":
+                config = getattr(runtime, "config", None) or self.config
+                message = ("Der Skill-Befehl ist fehlgeschlagen. Prüfe den Vorschlag und die Freigabe."
+                           if config.get("language") == "de" else
+                           "The skill command failed. Check the proposal and its approval.")
+                return json.dumps({"status": "error", "errorType": type(error).__name__, "error": message},
+                                  ensure_ascii=False)
             return json.dumps({"status": "error", "errorType": type(error).__name__, "error": str(error)})
         finally:
             if runtime is not None:
@@ -1229,7 +1331,8 @@ class Plur1busControlsPlugin(TelegramReviews):
             if identity.platform != "telegram":
                 return self._review_routes.command(runtime, who, command, arguments)
             return review_command(runtime, who, command, arguments,
-                                  verified_owner=verified_telegram_owner(who, self._hermes_home()))
+                                  verified_owner=verified_telegram_owner(who, self._hermes_home()),
+                                  on_ready=lambda: self._review_routes.morning_ready(runtime, who))
         except Exception as error:
             LOGGER.warning("Private review command unavailable (%s)", type(error).__name__)
             return denied
@@ -1241,6 +1344,15 @@ class Plur1busControlsPlugin(TelegramReviews):
         register_command = getattr(ctx, "register_command", None)
         if callable(register_command):
             register_command("plur1bus", handler=self.handle_command, description="PLUR1BUS persistent-memory controls")
+            # /memory belongs to Hermes' own memory approval gate.
+            def alias_handler(name):
+                def dispatch(raw_args=""):
+                    return self.handle_command(name + " " + raw_args)
+                return dispatch
+
+            for alias in ("forget", "correct", "wiki"):
+                register_command(alias, handler=alias_handler(alias),
+                                 description="PLUR1BUS " + alias)
         HookCollector(self._on_gateway_dispatch, self.config).register(ctx)
         from plur1bus_hermes.scheduled_knowledge import register_scheduled_knowledge
         register_scheduled_knowledge(ctx)
@@ -1299,7 +1411,7 @@ class Plur1busControlsPlugin(TelegramReviews):
             recall = provider_config.get("recall", {})
             weighting = recall.get("contextWeighting", {}) if isinstance(recall, dict) else {}
             owners = weighting.get("owners", {}) if isinstance(weighting, dict) else {}
-            peers = owners.get(agent) if isinstance(owners, dict) else None
+            peers = option_row(owners, agent)
             if (not identity or identity.platform not in {"slack", "discord"} or not isinstance(peers, list)
                     or f"{identity.platform}:{identity.user_id}" not in peers):
                 return None
@@ -1309,7 +1421,9 @@ class Plur1busControlsPlugin(TelegramReviews):
                               or not is_mutation_authorized(provider_config, identity)):
             return None
         provider_config = Plur1busMemoryProvider.resolve_profile_snapshot(hermes_home, profile, raw_config)
-        provider_config.update(hermesHome=str(hermes_home), _hermesProfile=profile)
+        provider_config.update(hermesHome=str(hermes_home), _hermesProfile=profile,
+                               _hermesThreadId=identity.thread_id if identity else "",
+                               _hermesChatType=identity.chat_type if identity else "")
         data_dir = Path(str(provider_config.get("dataDir") or "plur1bus")).expanduser()
         if not data_dir.is_absolute():
             data_dir = hermes_home / data_dir

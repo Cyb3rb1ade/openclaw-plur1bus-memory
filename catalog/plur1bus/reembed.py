@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import argparse
 import json
-import shutil
-import uuid
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .embedding_text import prepare_embedding_text
+from .generation import _activation_preconditions, activate_staged_generation, generation_namespace, read_generation
+from .reembed_staged import _exact_source_route, _safe_tables, apply_staged_reembed, plan_staged_reembed
+from .runtime_lease import exclusive_generation_lease
+from .writer_lock import writer_lock
 from .runtime import EmbeddingBackend
 from .validation import ValidationError, safe_agent_id
 
@@ -54,7 +55,12 @@ def _source_rows(agent_dir: Path) -> list[dict[str, Any]]:
 
 def build_report(data_dir: Path, agent_id: str, config: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Inventory an agent table without loading an embedding model or writing data."""
-    agent_dir = data_dir / "lancedb" / agent_id
+    agent_id = safe_agent_id(agent_id)
+    agent_dir = _exact_source_route(data_dir, agent_id, config)
+    active = read_generation(data_dir, agent_id, generation_namespace(config))
+    if active:
+        agent_dir = Path(active["targetRoute"])
+    _safe_tables(agent_dir)
     rows = _source_rows(agent_dir)
     dimensions = Counter(_vector_dimension(row.get("vector")) for row in rows)
     embedding = config.get("embedding")
@@ -86,50 +92,25 @@ def reembed(data_dir: Path, agent_id: str, config: dict[str, Any], *, apply: boo
         report["status"] = "ready"
         report["nextStep"] = "rerun with --apply after reviewing this report"
         return report
-    if not rows:
-        report["status"] = "completed"
-        report["backupPath"] = ""
-        report["reembeddedCards"] = 0
-        return report
-
-    agent_dir = data_dir / "lancedb" / agent_id
-    lancedb_root = agent_dir.parent
-    staging = lancedb_root / f".{agent_id}.reembed-{uuid.uuid4().hex}"
-    backup = lancedb_root / f"{agent_id}.backup-before-reembed-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}"
-    backend = EmbeddingBackend(dict(config["embedding"]), data_dir.parent)
-    cards: list[dict[str, Any]] = []
-    try:
-        for row in rows:
-            content = str(row.get("content", "")).strip()
-            if not content:
-                raise ValidationError(f"memory {row.get('id', '<unknown>')} has no content to re-embed")
-            embedding_text, _ = prepare_embedding_text(content, row.get("embeddingTextMode"))
-            cards.append({**row, "vector": backend.embed(embedding_text)})
-        try:
-            import lancedb
-        except ImportError as error:
-            raise RuntimeError("re-embedding requires the lancedb Python dependency") from error
-        staging.mkdir(parents=True, exist_ok=False)
-        # Tombstone note (7.4.0): this copies rows already live in the agent
-        # table verbatim — deleted/archived rows keep their status, no text is
-        # newly introduced, so the canonical reinsert guard cannot fire here.
-        # Revival protection relies on forget deleting the row itself.
-        lancedb.connect(str(staging)).create_table("memories", data=cards)
-        shutil.copytree(agent_dir, backup)
-        shutil.rmtree(agent_dir)
-        try:
-            shutil.move(str(staging), str(agent_dir))
-        except Exception:
-            shutil.move(str(backup), str(agent_dir))
-            raise
-    except Exception:
-        shutil.rmtree(staging, ignore_errors=True)
-        raise
+    # Retain the original complete source as the backup. The only cutover is
+    # the normal verified pointer transaction, never a recursive replacement.
+    agent_id = safe_agent_id(agent_id)
+    with exclusive_generation_lease(data_dir), writer_lock(data_dir):
+        plan = plan_staged_reembed(data_dir, agent_id, config, allow_empty_schema=True)
+        _activation_preconditions(plan, data_dir, agent_id, config, plan["planId"])
+        if plan["sourceRoute"] != report["sourceTable"] or len(rows) != plan["sourceCards"]:
+            raise ValidationError("source changed before re-embedding")
+        while True:
+            batch = apply_staged_reembed(plan, data_dir, agent_id, config, backend_factory=EmbeddingBackend)
+            if batch["completion"] == "staged":
+                break
+    switch = activate_staged_generation(plan, data_dir, agent_id, config, approved_plan_id=plan["planId"])
     report.update({
         "status": "completed",
-        "reembeddedCards": len(cards),
-        "backupPath": str(backup),
-        "targetVectorDimensions": _vector_dimension(cards[0]["vector"]),
+        "reembeddedCards": batch["cards"],
+        "backupPath": plan["sourceRoute"],
+        "activePath": switch["targetRoute"],
+        "targetVectorDimensions": plan["targetEmbedding"]["dimensions"],
     })
     return report
 

@@ -1,6 +1,8 @@
 """Profile-owned experience levels and bounded live reload of their selection."""
 from __future__ import annotations
 
+from .agent_options import option_row
+
 import json
 import logging
 import re
@@ -22,6 +24,7 @@ LOG = logging.getLogger(__name__)
 FEATURES = {
     "autoCapture": ("aware", "autoCapture"),
     "autoRecall": ("aware", "autoRecall"),
+    "temporalContext": ("aware", "temporalContext.enabled"),
     "scopeArm": ("aware", "recall.scopeArm.enabled"),
     "neighborExpansion": ("aware", "recall.neighborExpansion.enabled"),
     "chronologicalGrouping": ("aware", "recall.chronologicalGrouping"),
@@ -76,8 +79,8 @@ def selection(config, agent_id):
     """Resolve agent, default row, global level, then the previous individual settings."""
     experience = _mapping(config.get("experience"))
     agents = _mapping(experience.get("agents"))
-    agent_level = agents.get(agent_id) if agent_id.lower() not in ("global", "default") else None
-    for level, source in ((agent_level, "agent"), (agents.get("default"), "default"),
+    agent_level = option_row(agents, agent_id) if agent_id.lower() not in ("global", "default") else None
+    for level, source in ((agent_level, "agent"), (option_row(agents, "default"), "default"),
                           (experience.get("level"), "global")):
         if level in LEVELS:
             return level, source

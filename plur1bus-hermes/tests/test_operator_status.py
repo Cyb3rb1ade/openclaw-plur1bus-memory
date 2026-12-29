@@ -83,6 +83,7 @@ class OperatorStatusTests(unittest.TestCase):
             runtime, connect = self._runtime(Path(temporary), _Table())
             runtime.profile = 'Coder'
             result = read_operator_status(runtime, connect=connect)
+            self.assertEqual(result['profile'], 'Coder')
             self.assertEqual(result['cards']['byPrimaryAgent'], [{'id': 'main', 'profile': 'Coder', 'cards': 4}])
             failed = read_operator_status(runtime, connect=lambda _: (_ for _ in ()).throw(OSError('private path')))
             self.assertEqual(failed['cards']['byPrimaryAgent'], [{'id': 'main', 'profile': 'Coder', 'cards': None}])
@@ -160,6 +161,8 @@ class OperatorStatusTests(unittest.TestCase):
             runtime, connect = self._runtime(Path(temporary), _Table())
             runtime.hermes_home = Path(temporary)
             runtime.config["embedding"]["provider"] = "openai-compatible"
+            # Standalone uses the launch environment, a routed Hermes process the owning profile.
+            (Path(temporary) / ".env").write_text("OPENAI_API_KEY=unselected-fixture-key\n", encoding="utf-8")
             with patch.dict("os.environ", {"OPENAI_API_KEY": "unselected-fixture-key"}, clear=True):
                 status = read_operator_status(runtime, connect=connect)
                 self.assertEqual(status["embedding"]["credentials"], "environment_missing")

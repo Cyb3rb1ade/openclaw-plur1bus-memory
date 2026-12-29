@@ -10,9 +10,9 @@ from plur1bus_hermes.runtime import Plur1busRuntime
 
 @pytest.fixture
 def runtime(tmp_path):
-    runtime = Plur1busRuntime(tmp_path, {"merging": {"enabled": True}, "embedding": {"dimensions": 2}}, "main")
+    runtime = Plur1busRuntime(tmp_path, {"merging": {"enabled": True, "policy": "semantic"},
+                                       "embedding": {"dimensions": 2}}, "main")
     runtime._embedding.embed = lambda _text, purpose="passage": [0.1, 0.2]
-    runtime._domain.on_memory = Mock()
     runtime._internal_llm.available = lambda: True
     runtime._internal_llm.complete_json = Mock(return_value={"merge": True, "sameTopic": True, "contradiction": False})
     yield runtime

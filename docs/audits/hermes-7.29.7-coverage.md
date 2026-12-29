@@ -1,0 +1,56 @@
+# PLUR1BUS 7.29.7 for Hermes
+
+This review covers OpenClaw [v7.29.2 through the 7.29.7 merge](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/compare/b892946fde292af99568eb754d06526d80d9b352...d3b94250389c58a744c1f7700a402b3d23f8b337). The source pin is `d3b94250389c58a744c1f7700a402b3d23f8b337`. The Hermes parent `4c479ba820d6ed75db690df1838d80701c4c773c` retains the scheduled ownership, compaction and per-card expiry work in #333–335 on top of `7.29.2-hermes.1`. Python distributions use `7.29.7` and the installer and directory manifest use `7.29.7-hermes.0`.
+
+## Audit scope
+
+- The [15 commits](hermes-7.29.7-upstream-commits.tsv) affect 1,066 paths. The npm distribution carries the upstream JavaScript implementation, the control UI, the engine and tests. A trailing empty line in `lib/local-inference/runtime.js` and one in the backfill script were trimmed. The exact blob checks also record the Hermes packaging and deploy adaptations.
+- The [change index](hermes-7.29.7-change-index.tsv) maps every bullet to one or more rows below. Line numbers refer to the [pinned OpenClaw changelog](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/blob/d3b94250389c58a744c1f7700a402b3d23f8b337/CHANGELOG.md), before the Hermes release notes. It includes 3 entries from 7.29.3, 327 from 7.29.5, 3 from 7.29.6 and 2 from 7.29.7. Upstream bundled the work after 7.29.3 into 7.29.5. A single bullet can describe several subsystems.
+- The table describes the reachable Hermes features and boundaries. The controls wheel provides private commands, approvals and scheduled handoffs. The directory catalog entry alone contains the provider, dashboard and desktop extension. The [installer](../../distribution/README.md) includes Controls.
+
+## Feature coverage
+
+| Area | Native path and evidence | Boundary |
+| --- | --- | --- |
+| Workspace | [Vault](hermes-7.29.7-vault.md) and [graph](hermes-7.29.7-graph-wiki.md). Workspace selection, opt-in filters, protected paths, scans with incomplete counts, per-owner views, checked takeover with preserved originals and idempotent links. | Hermes updates its own five views and verified mirrors. Unknown files remain untouched. |
+| Review | [Morning and evening](hermes-7.29.7-morning.md). Per-note review, bulk low-risk approvals, source revisions, rejected notes, command previews, seven-day expiry without a watcher, quiet evening notices limited to the latest open batch under 24 hours old. | The native queue uses SQLite. Only an admitted owner turn or an already authorized background channel can deliver a scheduled notice. No implicit destination. |
+| Task-files | Changed private Markdown can be reviewed as notes. | OpenClaw project hubs, checkbox-to-task extraction, multi-vault review files and report archives belong to its vault schema. The native importer never claims those files. |
+| Merge | [Author-aware store and merge](hermes-7.29.7-merge.md). Exact comparisons normalize line endings. Semantic synthesis needs explicit policy and auto-apply permission. | Human and assistant statements keep separate provenance. |
+| Messages | [Private approvals](hermes-7.29.7-morning.md) and [critical delivery](hermes-7.29.7-critical.md). Routing includes profile, account, sender, conversation, thread and scope. Confirmation references expire. | Telegram buttons, typed commands in verified Discord DMs. The inspected Hermes Discord picker returns channel and value without the interacting user ID. It cannot replace the typed owner proof. No anonymous webchat approvals. |
+| Critical | [Classification and delivery](hermes-7.29.7-critical.md). Current card and ownership verified before action, bounded retries and receipts. | No live messaging or model credentials needed by the fixtures. |
+| Schedules | [Scheduled work](hermes-7.29.7-maintenance.md) and [reviews](hermes-7.29.7-morning.md). Per-owner admission, local-hour slots, daily expiry, independent of watcher activity. | Uses Hermes jobs and whole-hour schedules. OpenClaw cron provisioning, session archive layout, target discovery and its feature-cron CLI remain host-specific. |
+| Maintenance | [Maintenance](hermes-7.29.7-maintenance.md). Per-namespace Lance statistics and version retention, coordinated writers, durable progress, reinforcement, phase durations and one mood read per request. | Table compaction stays off until enabled. |
+| Retrieval | [Recall details](#recall-and-time) and [maintenance](hermes-7.29.7-maintenance.md). | End-to-end budgets still cap the two ranking phases. |
+| Isolation | [Neo and knowledge](hermes-7.29.7-neo.md), [recovery](hermes-7.29.7-recovery.md) and [Wiki](hermes-7.29.7-graph-wiki.md). Explicitly inconsistent owners or IDs block migration and review. | Agent option lookup preserves existing spelling. Credentials, homes, ACLs and stored profile identity keep their own scope. |
+| Reminders | [Time parsing and confirmation](hermes-7.29.7-reminders.md). English and German requests, cancellation and review. | Hermes requires explicit approval. A local sentence match is insufficient to schedule a job. |
+| Models | [Providers and storage](#providers-and-storage). Bounded IPC batches, independent fallback credentials, provider-local reranking presets and a single local LiteRT-LM service for supported modalities. | ONNX and shared LiteRT-LM are distinct choices. The latter requires its own approved local setup. |
+| Migration | [Staging, deletion records and restore](hermes-7.29.7-recovery.md). Preview, backup, provider pause, revalidation, activation and recovery. | Active v1 stores remain readable. Incomplete v1 staging requires a new plan. Complete any pending v1 restore with the original release before upgrading. |
+| Media | [Media](#providers-and-storage). Explicit uploads, local search, measured recall thresholds, interrupted rebuild, resume, confirmed discard, generation rollback and deletion. | The native library contains operator uploads. There is no OpenClaw message archive feed, attachment queue or reliable chat-to-file lineage. Forgetting a text card cannot delete an unrelated uploaded file. |
+| Experience | [Emotion, episodes and dreams](hermes-7.29.7-episodes.md) and [Neo](hermes-7.29.7-neo.md). Private source attribution, scoped evidence, DST-aware windows, weekly REM and neutral mood behavior. | REM associations use the native deterministic model. No OpenClaw vector-pattern merger or direct group-episode vault publisher. |
+| Commands | [Wiki](hermes-7.29.7-graph-wiki.md) and [edits](#recall-and-time). | Hermes keeps its built-in `/memory`. Use `/plur1bus memory` for the plugin. Speaker mappings remain explicit. |
+| Workshop | [Skill Workshop](hermes-7.29.7-skills.md). Evidence counts, review, promotion, ownership and recoverable partial publication. | The native private destination requires approved publication. An explicitly shared workspace is never silently published as a private skill. |
+| UI | [GUI](#desktop-and-web). Both independently packaged interfaces include English and German controls and help. | Provider changes and text migrations need an authorized Desktop connection. The web dashboard exposes provider status and directions. Secrets stay with Hermes. |
+| Install | [Installer review](hermes-7.29.7-installer.md). Backups, interrupted swaps, path ownership, verified restoration and PM-owned generations. Native packages declare IANA data for hosts without system zoneinfo. | Cross-platform build and runtime evidence belongs to the artifact set for its exact commit. |
+| OpenClaw | Upstream tests, scripts, control UI, TTS, platform adapters and deployment checks travel with the upstream JS sources. | OpenClaw configuration discovery, runner flags, relay buttons, voice state directories and internal dependency checks have no direct Hermes invocation. |
+
+## Recall and time
+
+- Relative dates use calendar boundaries in the selected zone or the system zone. A past `validUntil` preserves history. A passed `expiresAt` excludes a record from recall and corrections. A second check after writing the candidate prevents an expired or changed source being retired. The owner can still forget a specific expired ID.
+- Multi-identity recall allows up to 400 ms for query embedding and up to 600 ms for shared reranking within the overall budget. Late rankings preserve fused order. Newest authorized rows are selected before substring filtering. Chunks and original messages share origin checks, including neighbors and additive recall. Diagnostics and usage receipts follow the actually injected IDs.
+- Short user turns get the same clock context when enabled. Session gap hints keep at most 256 opaque keys in memory and reset on process restart. Speculative prefetch cannot advance the clock.
+- `/correct`, `/forget` and `/plur1bus correct trust` bind the current card revision. The reviewed replacement preserves paragraphs. Re-admission of invalidated evidence must start as untrusted.
+- Tests in `plur1bus-hermes/tests` include `test_temporal_7297.py`, `test_turn_time_7297.py`, `test_identity_budget_7297.py`, `test_read_versions_7297.py`, `test_recall_delivery_7297.py` and `test_command_edits_7297.py`.
+
+## Providers and storage
+
+A remote rerank key stays bound to its owner, provider and address. Switching off or choosing a local model preserves prior options. A provider change discloses the impact on credentials. The fallback embedder has its own credential. Provider timeout and response sizes remain bounded. A provider pause exposes progress without logging text or endpoints. A new review of the same plan can reuse verified, already paid work.
+
+A media conversion stores each completed file in a separate SQLite transaction. Inference runs outside the transaction, with a per-library lock against concurrent conversion or cancellation. A user can pause after a file, resume after reopening or discard precisely the unfinished target. The original vectors remain available until the final verification. A newer upload blocks a lossy rollback. Deleting a file also removes its staged copy.
+
+See `test_reranker_7297.py`, `test_embedding_delivery_7297.py`, `test_retrieval_pause_7297.py`, `test_retrieval_backup_7297.py`, `test_media_resume_7297.py` and `test_reembed_recovery_7297.py`.
+
+## Desktop and web
+
+The UI keeps unsaved text through ordinary refreshes and rejects stale results and stale confirmations. A profile or agent change clears the previous view. Settings search includes translated option labels. The workspace panel distinguishes a pause from an explicit off switch. Morning and evening preparation, delivery, local hours, time zones, filters and retention are separate settings. The settings also cover reminder detection, merge policy, maintenance, recall timing and profile-specific assignments. Provider previews focus the review panel, name the owner, display the actual target dimensions and estimate the vector footprint. Read failures are distinct from measured zero counts.
+
+See `tests/hermes-7297-operator.test.js`, both shipped interface harnesses, the dashboard integration suite and `test_operator_7297.py`. `hermes-dashboard/tests/verify_review_gateway.py` exercises the actual host dispatch and command paths against temporary profiles with simulated transport and embeddings.

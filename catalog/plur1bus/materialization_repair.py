@@ -2,12 +2,12 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-import os
 from typing import Any
 import uuid
 
 from .cognition import analyze_text, contradiction_score
-from .validation import safe_memory_id, resolve_inside
+from .memory_kind import memory_card, memory_clause, wiki_entry
+from .validation import safe_memory_id
 from .writer_lock import writer_lock
 
 
@@ -29,34 +29,16 @@ def repair_materialization(domain: Any, record: dict[str, Any], table: Any,
         if not rows:
             domain._store_metadata(record, importance=importance)
             report["repaired"].append("metadata")
-        workspace = domain._scope_workspace_dir(selector)
-        raw_note = workspace / "plur1bus" / "memories" / f"{identifier}.md"
-        if any(path.is_symlink() for path in (raw_note, raw_note.parent, raw_note.parent.parent)):
-            report["conflicts"].append("mirror-symlink")
+        if wiki_entry(record):
+            report["complete"] = True
             return report
-        note = resolve_inside(str(workspace), "plur1bus", "memories", f"{identifier}.md")
-        prefix = (
-            f"---\nid: {identifier}\nagent: {domain.agent_id}\nstatus: active\n"
-            f"type: {record.get('type', 'observation')}\ncreated: {record.get('createdAt', '')}\n"
-            f"tags:\n  - plur1bus/memory\n  - plur1bus/agent/{domain.agent_id}\n---\n\n"
-            f"{record.get('content', '')}\n\n"
-        )
-        if note.exists():
-            if not note.is_file() or note.stat().st_size > 256_000:
-                report["conflicts"].append("mirror-type-or-size")
-                return report
-            text = note.read_text()
-            if not text.startswith(prefix) or text.count('<section id="graph-links">') != 1 or text.count("</section>") != 1:
-                report["conflicts"].append("manual-mirror-change")
-                return report
-        else:
-            note.parent.mkdir(parents=True, exist_ok=True)
-            descriptor = os.open(note, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-            with os.fdopen(descriptor, "w") as handle:
-                handle.write(prefix + '<section id="graph-links">\n<!-- PLUR1BUS managed graph links -->\n</section>\n')
-                handle.flush()
-                os.fsync(handle.fileno())
+        mirror = domain._write_obsidian_note(record, repair=True)
+        if mirror in {"conflict", "unreadable"}:
+            report["conflicts"].append("manual-mirror-change" if mirror == "conflict" else "mirror-unavailable")
+            return report
+        if mirror == "written":
             report["repaired"].append("mirror")
+        # A disabled bridge or withheld card must not disable cognition and graph repair.
         neo = domain._scope_neo_dir(selector)
         cognition = domain._read_jsonl(neo / "memory-cognition.jsonl")
         stamp = {"agentId": domain.agent_id, "scopeKey": selector.scope_key,
@@ -68,10 +50,14 @@ def repair_materialization(domain: Any, record: dict[str, Any], table: Any,
             })
         edges = domain._read_jsonl(neo / "memory-graph.jsonl")
         known = {(row.get("source"), row.get("target"), row.get("type"), row.get("scopeKey")) for row in edges}
+        fields = getattr(getattr(table, "schema", None), "names", ())
+        columns = fields if isinstance(fields, (tuple, list, set, frozenset)) else ()
         neighbors = domain._filter_rows(table.search(record["vector"]).where(
-            selector.where(" AND status = 'active'")
+            selector.where(" AND status = 'active'") + memory_clause(columns)
         ).limit(4).to_list(), selector)
         for neighbor in neighbors:
+            if not memory_card(neighbor):
+                continue
             target = safe_memory_id(neighbor.get("id"))
             if target == identifier:
                 continue

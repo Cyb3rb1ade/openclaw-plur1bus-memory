@@ -44,10 +44,11 @@ except ImportError:  # Older Hermes may have MemoryProvider but no status shape.
 from .service import PLUR1BUS_SERVICE
 from .review_routes import bind_runtime, current_owner, request_review
 from .credentials import profile_secret
-from .runtime import Plur1busRuntime, validate_native_embedding_config
+from .runtime import Plur1busRuntime, PreparedRecall, validate_native_embedding_config
 from .namespaces import binding_from_scope, normalize_scope_context
 from .validation import ValidationError, normalize_text_payload, resolve_inside, safe_agent_id, safe_memory_id
 from .valid_time import normalize_timestamp
+from .turn_clock import TurnClock
 from .runtime_scheduler import AdmissionRejected, BoundedExecutor
 
 
@@ -110,6 +111,7 @@ class Plur1busMemoryProvider(MemoryProvider):
         self._prefetch_cache: dict[str, str] = {}
         self._prefetch_futures: dict[str, Future[str]] = {}
         self._prefetch_lock = threading.RLock()
+        self._turn_clock = TurnClock()
         self._prefetch_generation = 0
         self._last_recall_status: RecallStatus | None = None
         self._active_runtime_agent: str | None = None
@@ -404,26 +406,24 @@ class Plur1busMemoryProvider(MemoryProvider):
         del kwargs
         self._refresh_owner_context()
         self._last_recall_status = None
-        if not self._feature_enabled("autoRecall"):
-            return ""
         # A speculative or late read does not rotate the host's write session.
         active_session = session_id or self._session_id
         text = str(query).strip()
         if not text:
             return ""
-        key = self._experience_prefetch_key(text, active_session)
         with self._prefetch_lock:
+            if self._closed:
+                return ""
+            if not self._feature_enabled("autoRecall"):
+                return self._turn_context("", active_session)
+            key = self._experience_prefetch_key(text, active_session)
+            generation = self._prefetch_generation
             result = self._prefetch_cache.pop(key, "")
-        if result:
-            return self._format_recall_context(result)
-
-        future = self._queue_recall(text, active_session, key)
-        if future is None:
-            # A background callback may have completed between the cache check
-            # and queue lookup. It is still safe only for this exact query key.
-            with self._prefetch_lock:
-                result = self._prefetch_cache.pop(key, "")
-            return self._format_recall_context(result) if result else ""
+            if result:
+                return self._turn_context(result, active_session)
+            future = self._queue_recall(text, active_session, key)
+            if future is None:
+                return ""
         try:
             result = future.result(timeout=self._current_recall_wait_seconds())
         except TimeoutError:
@@ -435,14 +435,34 @@ class Plur1busMemoryProvider(MemoryProvider):
         except Exception as error:
             logger.warning("PLUR1BUS recall failed: %s", type(error).__name__)
             return ""
-        if not result:
-            return ""
         # Consume a synchronously observed result so the callback cannot inject
         # it again on a later turn. Other completed async keys stay retained.
         with self._prefetch_lock:
-            self._prefetch_futures.pop(key, None)
-            self._prefetch_cache.pop(key, None)
-        return self._format_recall_context(result)
+            if generation != self._prefetch_generation:
+                return ""
+            if self._prefetch_futures.get(key) is future:
+                self._prefetch_futures.pop(key, None)
+            if self._prefetch_cache.get(key) is result:
+                self._prefetch_cache.pop(key, None)
+            return self._turn_context(result, active_session)
+
+    def _turn_context(self, result: str, session: str) -> str:
+        """Admit primary context first. Never move the user clock on a background read."""
+        payload = self._format_recall_context(result) if result else ""
+        runtime = self._runtime
+        if (not self._active_runtime_agent or self._agent_context != "primary"
+                or runtime is None or getattr(runtime, "experience", None) is None):
+            return payload
+        recall = self.config.get("recall")
+        budget = recall.get("globalInjectMaxChars") if isinstance(recall, Mapping) else None
+        if type(budget) not in (int, float) or not 0 < budget < math.inf:
+            budget = 17000
+        try:
+            clock = self._turn_clock.describe(runtime, self.config, session, int(budget) - len(payload) - bool(payload))
+        except Exception as error:
+            logger.warning("PLUR1BUS turn clock unavailable: %s", type(error).__name__)
+            return payload
+        return "\n".join(part for part in (clock, payload) if part)
 
     def recall_status(self) -> RecallStatus | None:
         """Describe only the context injected by the current prefetch call."""
@@ -598,6 +618,8 @@ class Plur1busMemoryProvider(MemoryProvider):
         config_dir = root / "plugins" / "plur1bus"
         config_dir.mkdir(parents=True, exist_ok=True)
         target = resolve_inside(str(config_dir), "config.json")
+        from .reranker_settings import native_selection
+        from .generation import _atomic_json
         existing = self._read_json(target)
         merged = {
             **existing,
@@ -610,29 +632,29 @@ class Plur1busMemoryProvider(MemoryProvider):
                 "dimensions": self._positive_int(values.get("embeddingDimensions", existing.get("embedding", {}).get("dimensions", 768)), "embeddingDimensions"),
                 "apiKeyEnv": "PLUR1BUS_EMBEDDING_API_KEY",
             },
-            "reranker": {
-                **dict(existing.get("reranker", {})),
-                "provider": str(values.get("rerankerProvider", existing.get("reranker", {}).get("provider", "local-transformers"))),
-                "model": str(values.get("rerankerModel", existing.get("reranker", {}).get("model", _DEFAULT_RERANKER_MODEL))),
-                "apiKeyEnv": "PLUR1BUS_RERANKER_API_KEY",
-                "fallbackProvider": str(values.get("rerankerFallback", existing.get("reranker", {}).get("fallbackProvider", "local-transformers"))),
-                "fallbackModel": str(values.get("rerankerFallbackModel", existing.get("reranker", {}).get("fallbackModel", _DEFAULT_RERANKER_MODEL))),
-            },
+            **native_selection(existing, values, _DEFAULT_RERANKER_MODEL),
         }
-        base_url = str(values.get("embeddingBaseUrl", "")).strip()
+        previous = existing.get("embedding", {})
+        embedding = merged["embedding"]
+        unchanged = previous.get("provider") == embedding["provider"]
+        base_url = str(values.get("embeddingBaseUrl", (previous.get("baseUrl") or "") if unchanged else "")).strip()
         if base_url:
-            merged["embedding"]["baseUrl"] = base_url
+            from .runtime import _retrieval_endpoint
+            _retrieval_endpoint(base_url)
+            embedding["baseUrl"] = base_url
         else:
-            merged["embedding"].pop("baseUrl", None)
-        if merged["embedding"]["provider"] == "omlx":
-            merged["embedding"]["apiKeyEnv"] = "OMLX_API_KEY"
-        reranker_base_url = str(values.get("rerankerBaseUrl", "")).strip()
-        if reranker_base_url:
-            merged["reranker"]["baseUrl"] = reranker_base_url
+            embedding.pop("baseUrl", None)
+        if unchanged and base_url.rstrip("/") == str(previous.get("baseUrl") or "").rstrip("/"):
+            if "apiKeyEnv" in previous:
+                embedding["apiKeyEnv"] = previous["apiKeyEnv"]
+            elif previous.get("apiKey"):
+                embedding.pop("apiKeyEnv", None)
         else:
-            merged["reranker"].pop("baseUrl", None)
-        if merged["reranker"]["provider"] == "omlx":
-            merged["reranker"]["apiKeyEnv"] = "OMLX_API_KEY"
+            embedding.pop("apiKey", None)
+            if embedding["provider"] in {"openai-compatible", "omlx"} and (previous.get("apiKeyEnv") or previous.get("apiKey")):
+                raise ValueError("Review an embedding provider change in the model settings.")
+            if embedding["provider"] == "omlx":
+                embedding.pop("apiKeyEnv", None)
         if merged["embedding"]["provider"] == "litert-lm":
             # The Hermes setup form has no LiteRT socket controls. Preserve the reviewed target.
             from .litert_embedding import FIELDS as litert_fields
@@ -649,17 +671,27 @@ class Plur1busMemoryProvider(MemoryProvider):
                 "dimensions": self._positive_int(values.get("embeddingFallbackDimensions", existing.get("embedding", {}).get("fallback", {}).get("dimensions", merged["embedding"]["dimensions"])), "embeddingFallbackDimensions"),
             }
         merged["retrieval"] = {"mode": "plur1bus"}
+        prior = getattr(self, "config", {})
         self.config = merged
-        self._validate_runtime_config()
-        target.write_text(json.dumps(merged, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        try:
+            self._validate_runtime_config()
+            _atomic_json(target, merged)
+        except Exception:
+            self.config = prior
+            raise
 
     def get_tool_schemas(self) -> list[dict[str, Any]]:
+        from .merge_policy import TOOL_ORIGINS
         schemas = [
             self._tool_schema(
                 "memory_store",
                 "Store a durable PLUR1BUS memory. Reserve exactly 1.0 importance for a memory you decide must never be forgotten.",
                 {
                     "text": {"type": "string", "maxLength": 20000},
+                    "sourceUrl": {"type": "string", "maxLength": 500, "description": "Optional source reference. Never fetched."},
+                    "evidenceQuote": {"type": "string", "maxLength": 200, "description": "Optional verbatim supporting text."},
+                    "origin": {"type": "string", "enum": list(TOOL_ORIGINS),
+                               "description": "Optional reported origin of the evidence. Does not change author or permissions."},
                     "importance": {"type": "number", "minimum": 0, "maximum": 1},
                     "validFrom": {"type": "string", "description": "Optional absolute ISO-8601/epoch-ms time when the claim became true. Omit vague or relative dates; never guess."},
                     "validUntil": {"type": "string", "description": "Optional absolute ISO-8601/epoch-ms time when the claim ceased to be true. Omit unknown or ongoing bounds; never guess."},
@@ -734,8 +766,16 @@ class Plur1busMemoryProvider(MemoryProvider):
             return json.dumps(request_review(self._runtime, binding, tool_name, args, kwargs))
         arguments = dict(args or {})
         if tool_name == "memory_store":
-            text = str(arguments.get("text", "")).strip()
-            if text:
+            from .merge_policy import tool_evidence
+            text = arguments.get("text")
+            if not isinstance(text, str) or len(text) > 20_000 or "\x00" in text:
+                return json.dumps({"ok": False, "error": "memory_store requires text up to 20000 characters"})
+            if text.strip():
+                try:
+                    evidence = tool_evidence(arguments.get("sourceUrl", ""), arguments.get("evidenceQuote", ""),
+                                             arguments.get("origin", ""))
+                except ValueError:
+                    return json.dumps({"ok": False, "error": "invalid memory evidence"})
                 importance = arguments.get("importance")
                 if importance is not None:
                     try:
@@ -764,6 +804,7 @@ class Plur1busMemoryProvider(MemoryProvider):
                         valid_until=arguments.get("validUntil"),
                         expires_at=arguments.get("expiresAt"),
                         ttl=arguments.get("ttl"),
+                        **({"evidence": evidence} if any(evidence.values()) else {}),
                     )
                 except (ValueError, RuntimeError) as error:
                     logger.warning("Memory store admission failed (%s)", type(error).__name__)
@@ -899,6 +940,8 @@ class Plur1busMemoryProvider(MemoryProvider):
     def _format_recall_context(self, result: str) -> str:
         """Fence recall and refresh the host recall indicator atomically."""
         count = sum(1 for line in result.splitlines() if line.lstrip().startswith("- "))
+        if isinstance(result, PreparedRecall):
+            result.acknowledge()
         self._last_recall_status = RecallStatus("PLUR1BUS", count)
         return f"<memory-context>\n{result}\n</memory-context>"
 
@@ -1055,7 +1098,7 @@ class Plur1busMemoryProvider(MemoryProvider):
             return ""
         if isinstance(Plur1busRuntime, type) and isinstance(runtime, Plur1busRuntime):
             return runtime.recall(query, session_id=session_id, automatic=True,
-                                  timeout_seconds=self._current_recall_wait_seconds())
+                                  timeout_seconds=self._current_recall_wait_seconds(), defer_delivery=True)
         try:
             return runtime.recall(query, session_id=session_id)
         except TypeError as error:
@@ -1077,7 +1120,7 @@ class Plur1busMemoryProvider(MemoryProvider):
         except Exception:
             result = ""
         with self._prefetch_lock:
-            if generation != self._prefetch_generation:
+            if generation != self._prefetch_generation or self._prefetch_futures.get(key) is not future:
                 return
             self._prefetch_futures.pop(key, None)
             # A deleted or expired media reference must never be replayed from

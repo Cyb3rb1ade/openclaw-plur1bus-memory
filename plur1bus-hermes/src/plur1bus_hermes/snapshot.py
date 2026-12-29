@@ -21,6 +21,7 @@ from .file_io import replace_file
 from .generation import _atomic_json
 from .restore_guard import restore_guard_path, assert_restore_idle
 from .runtime_lease import exclusive_generation_lease
+from .snapshot_deletions import protection, reconcile
 from .validation import resolve_inside, ValidationError
 from .writer_lock import writer_lock
 
@@ -89,11 +90,17 @@ def _in_media_tree(relative: str) -> bool:
     return relative.partition("/")[0].casefold() == "_media"
 
 
+def _walk_error(error):
+    raise error
+
+
 def _inventory(root: Path, *, missing=False, exclude_media=False):
-    if not root.exists():
+    try:
+        root.lstat()
+    except FileNotFoundError as error:
         if missing:
             return None
-        raise ValidationError(f"snapshot source is absent: {root}")
+        raise ValidationError(f"snapshot source is absent: {root}") from error
     if root.is_symlink():
         raise ValidationError("snapshot root changed to a symlink")
     if root.is_file():
@@ -101,7 +108,7 @@ def _inventory(root: Path, *, missing=False, exclude_media=False):
     if not root.is_dir():
         raise ValidationError("snapshot root is not a file or directory")
     files, directories = {}, []
-    for current, children, names in os.walk(root, followlinks=False):
+    for current, children, names in os.walk(root, followlinks=False, onerror=_walk_error):
         for name in sorted(children + names):
             path = Path(current) / name
             metadata = path.lstat()
@@ -176,7 +183,7 @@ def _offline(roots, *, restoring=False):
         yield stack
 
 
-def _copy_tree(source, destination, inventory, *, media_source=None):
+def _copy_tree(source, destination, inventory, *, media_source=None, protected_source=None, protected=()):
     if destination.exists() or destination.is_symlink():
         raise ValidationError("staging destination already exists")
     if inventory["kind"] == "directory":
@@ -185,6 +192,8 @@ def _copy_tree(source, destination, inventory, *, media_source=None):
             resolve_inside(str(destination), relative).mkdir(parents=True, exist_ok=True, mode=0o700)
     for relative, expected in inventory["files"].items():
         origin = media_source if media_source is not None and _in_media_tree(relative) else source
+        if relative in protected:
+            origin = protected_source
         src = resolve_inside(str(origin), relative) if relative else origin
         dest = resolve_inside(str(destination), relative) if relative else destination
         dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -283,12 +292,22 @@ def plan_restore(snapshot: Path, data_dirs, includes):
     _outside(snapshot, roots)
     if roots != [{"path": item["path"], "data": item["data"]} for item in manifest["roots"]]:
         raise ValidationError("explicit restore roots must match the original snapshot locations exactly")
+    for item in roots:
+        if item["data"]:
+            assert_restore_idle(Path(item["path"]))
     current = [_root_inventory(item, missing=True) for item in roots]
-    plan = {"version": 1, "operation": "restore", "snapshot": str(snapshot), "digest": manifest["digest"],
-            "roots": roots, "before": current,
-            "warning": "Point-in-time rollback, including memories forgotten since this snapshot and old configuration. "
+    recovery = []
+    for index, item in enumerate(roots):
+        if item["data"] and current[index] and current[index]["kind"] != "directory":
+            raise ValidationError("restore data root must be a directory")
+        reviewed = protection(snapshot / str(index), manifest["roots"][index]["inventory"],
+                              Path(item["path"]), current[index], manifest.get("includeMedia")) if item["data"] else None
+        recovery.append(reviewed["summary"] if reviewed else None)
+    plan = {"version": 2, "operation": "restore", "snapshot": str(snapshot), "digest": manifest["digest"],
+            "roots": roots, "before": current, "recovery": recovery,
+            "warning": "Rolls back memories and configuration while preserving recorded deletions and current archives. "
                        "Current roots are retained separately. "
-                       + ("Media will also roll back." if manifest.get("includeMedia") else
+                       + ("Included media rolls back without deleted items or pending rebuilds." if manifest.get("includeMedia") else
                           "Media excluded from the snapshot stays current.")}
     return {**plan, "confirmation": _digest(plan)}
 
@@ -305,6 +324,7 @@ def append_destructive_op_log(journal_path, event, confirmation, **details):
     with os.fdopen(fd, "a", encoding="utf-8") as stream:
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
             raise ValidationError("unsafe restore audit file")
+        stream.seek(0, os.SEEK_END)
         stream.write(json.dumps({"event": event, "confirmation": confirmation,
             "at": datetime.now(timezone.utc).isoformat(), **details}, sort_keys=True) + "\n")
         stream.flush()
@@ -326,6 +346,60 @@ def _restore_inventory(manifest, index, before):
             "files": {**expected["files"], **files}}, True
 
 
+def _restore_paths(item, token):
+    root = Path(item["path"])
+    new = root.with_name(f".{root.name}.plur1bus-{token}-new")
+    old = root.with_name(f".{root.name}.plur1bus-{token}-old")
+    return tuple(_path(path) for path in (root, new, old))
+
+
+def _matches_before(item, root, before):
+    actual = _inventory(root, missing=True)
+    # Acquiring the offline lease creates only this empty coordination tree.
+    if before is None and item["data"] and actual == {"kind": "directory", "directories": ["state"], "files": {}}:
+        return True
+    return actual == before
+
+
+def _prepare_restore(plan, manifest, token, resume):
+    """Finish and verify every staged root before replacing the first one."""
+    prepared = []
+    counts = {"memoriesDeleted": 0, "mediaDeleted": 0}
+    for index, item in enumerate(plan["roots"]):
+        before = plan["before"][index]
+        root, new, old = _restore_paths(item, token)
+        if old.exists() or not _matches_before(item, root, before):
+            raise ValidationError("target changed since restore approval")
+        if new.exists():
+            if not resume:
+                raise ValidationError("restore staging is incomplete or changed")
+            _move_root(new, new.with_name(new.name + "-incomplete-" + uuid.uuid4().hex))
+        expected, preserve_media = _restore_inventory(manifest, index, before)
+        options = {"media_source": root} if preserve_media else {}
+        source = Path(plan["snapshot"]) / str(index)
+        if item["data"]:
+            protected = protection(source, manifest["roots"][index]["inventory"], root, before,
+                                    manifest.get("includeMedia"))
+            if protected["summary"] != plan["recovery"][index]:
+                raise ValidationError("deletion history changed since restore approval")
+            carry = protected["carry"]
+            if carry:
+                directories = set(expected["directories"])
+                for key in carry:
+                    directories.update(parent.as_posix() for parent in Path(key).parents if parent != Path("."))
+                expected = {**expected, "files": {**expected["files"], **carry}, "directories": sorted(directories)}
+                options.update(protected_source=root, protected=carry)
+        _copy_tree(source, new, expected, **options)
+        if item["data"]:
+            totals = reconcile(new, root, expected, protected)
+            for key, value in totals.items():
+                counts[key] += value
+        prepared.append(_digest(_inventory(new)))
+        if not _matches_before(item, root, before):
+            raise ValidationError("target changed during restore staging")
+    return {"roots": prepared, "recovery": counts}
+
+
 def restore_snapshot(snapshot: Path, data_dirs, includes, *, confirmation: str, stopped: bool, resume=False):
     """Restore original paths with retained previous roots and crash-safe guards."""
     roots = _roots(data_dirs, includes)
@@ -337,7 +411,7 @@ def restore_snapshot(snapshot: Path, data_dirs, includes, *, confirmation: str, 
             raise ValidationError("restore journal is absent or unsafe")
         journal = json.loads(journal_path.read_text())
         plan = journal["plan"]
-        if (plan.get("confirmation") != confirmation or plan.get("roots") != roots
+        if (plan.get("version") != 2 or plan.get("confirmation") != confirmation or plan.get("roots") != roots
                 or plan.get("snapshot") != str(_path(snapshot))
                 or _digest({k: v for k, v in plan.items() if k != "confirmation"}) != confirmation):
             raise ValidationError("restore approval or targets differ from interrupted transaction")
@@ -373,8 +447,7 @@ def restore_snapshot(snapshot: Path, data_dirs, includes, *, confirmation: str, 
             if not resume:
                 # Lease creation can add only empty coordination state directories.
                 for index, item in enumerate(roots):
-                    current = _root_inventory(item, missing=True)
-                    if plan["before"][index] is not None and current != plan["before"][index]:
+                    if not _matches_before(item, Path(item["path"]), plan["before"][index]):
                         raise ValidationError("target changed before restore lease")
                 _atomic_json(journal_path, journal)
             token = journal["transaction"]
@@ -390,40 +463,42 @@ def restore_snapshot(snapshot: Path, data_dirs, includes, *, confirmation: str, 
             # Release child handles before directory renames (required on Windows).
             leases.close()
             append_destructive_op_log(journal_path, "snapshot.restore.resume" if resume else "snapshot.restore.begin", confirmation)
+            if journal.get("state") == "preparing":
+                result = _prepare_restore(plan, manifest, token, resume)
+                journal.update(state="prepared", prepared=result,
+                               receipt=_digest([confirmation, token, result]))
+                _atomic_json(journal_path, journal)
+                append_destructive_op_log(journal_path, "snapshot.restore.prepared", confirmation, **result["recovery"])
+            prepared = journal.get("prepared")
+            if (journal.get("state") not in ("prepared", "complete") or not isinstance(prepared, dict)
+                    or journal.get("receipt") != _digest([confirmation, token, prepared])
+                    or len(prepared["roots"]) != len(roots)):
+                raise ValidationError("invalid restore preparation receipt")
             backups = []
             for index, item in enumerate(roots):
-                root = Path(item["path"])
-                new = root.with_name(f".{root.name}.plur1bus-{token}-new")
-                old = root.with_name(f".{root.name}.plur1bus-{token}-old")
-                expected, preserve_media = _restore_inventory(manifest, index, plan["before"][index])
-                media_options = {"media_source": old if old.exists() else root} if preserve_media else {}
-                for path in (root, new, old):
-                    _path(path)
-                if plan["before"][index] is None and root.exists() and _inventory(root) == expected:
-                    backups.append("")
+                root, new, old = _restore_paths(item, token)
+                before = plan["before"][index]
+                expected = prepared["roots"][index]
+                if old.exists() and not _matches_before(item, old, before):
+                    raise ValidationError("retained pre-restore backup changed")
+                if not new.exists():
+                    if ((before is not None and not old.exists()) or not root.exists()
+                            or _digest(_inventory(root)) != expected):
+                        raise ValidationError("restore target changed while transaction was interrupted")
+                    backups.append(str(old) if old.exists() else "")
                     continue
+                if _digest(_inventory(new)) != expected:
+                    raise ValidationError("reviewed restore staging changed")
                 if old.exists():
-                    # Never interpret a manual edit after interruption as our output.
-                    if plan["before"][index] is not None and _inventory(old) != plan["before"][index]:
-                        raise ValidationError("retained pre-restore backup changed")
-                    if root.exists() and _inventory(root) == expected:
-                        backups.append(str(old))
-                        continue
                     if root.exists():
                         raise ValidationError("restore target changed while transaction was interrupted")
-                if not new.exists():
-                    _copy_tree(_path(snapshot) / str(index), new, expected, **media_options)
-                elif _inventory(new) != expected:
-                    if not resume:
-                        raise ValidationError("restore staging is incomplete or changed")
-                    _move_root(new, new.with_name(new.name + "-incomplete-" + uuid.uuid4().hex))
-                    _copy_tree(_path(snapshot) / str(index), new, expected, **media_options)
-                if not old.exists() and root.exists():
-                    if plan["before"][index] is not None and _inventory(root) != plan["before"][index]:
+                else:
+                    if not _matches_before(item, root, before):
                         raise ValidationError("target changed since restore approval")
-                    _move_root(root, old)
+                    if root.exists():
+                        _move_root(root, old)
                 _move_root(new, root)
-                if _inventory(root) != expected:
+                if _digest(_inventory(root)) != expected:
                     raise ValidationError("restored root failed final verification")
                 backups.append(str(old) if old.exists() else "")
                 append_destructive_op_log(journal_path, "snapshot.restore.root_verified", confirmation, root=str(root))
@@ -435,7 +510,8 @@ def restore_snapshot(snapshot: Path, data_dirs, includes, *, confirmation: str, 
                     marker = restore_guard_path(Path(item["path"]))
                     marker.unlink()
                     _sync_directory(marker.parent)
-            return {"complete": True, "retainedBackups": backups, "journal": str(journal_path)}
+            return {"complete": True, "retainedBackups": backups, "journal": str(journal_path),
+                    "recovery": prepared["recovery"]}
     finally:
         os.close(descriptor)
 

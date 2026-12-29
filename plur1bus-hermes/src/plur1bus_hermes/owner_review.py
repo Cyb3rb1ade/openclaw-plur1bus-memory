@@ -203,8 +203,8 @@ def _list_merges(store, who, page):
 
 
 def review_command(runtime, identity, command, arguments, *, verified_owner=False, verified_inbound=False,
-                   device_id="", session_id="", is_admin=False) -> str:
-    """Handle an authorized human's /plur1bus review-op or /plur1bus curation merges."""
+                   device_id="", session_id="", is_admin=False, on_ready=None) -> str:
+    """Handle typed reviews from an authorized, private, human Controls invocation."""
     who = None
     try:
         who = reviewer(runtime, identity, verified_owner, verified_inbound=verified_inbound,
@@ -214,6 +214,20 @@ def review_command(runtime, identity, command, arguments, *, verified_owner=Fals
         if any(not isinstance(part, str) or len(part) > 96 for part in arguments):
             raise Unavailable()
         args = list(arguments)
+        if command in ("review", "obsidian", "evening"):
+            from . import morning_review
+            result = morning_review.command(who, command, args, on_ready=on_ready)
+            if command == "review" and not args and who.owner and who.selector.scope_type == "agent-private":
+                try:
+                    from .skill_workshop import SkillWorkshop
+                    settings = runtime.config.get("skillWorkshop")
+                    if isinstance(settings, dict) and settings.get("enabled") is True:
+                        reminder = SkillWorkshop(runtime).weekly_reminder()
+                        if reminder:
+                            return result + "\n\n" + reminder
+                except Exception as error:
+                    _LOG.warning("Weekly skill hint unavailable (%s)", type(error).__name__)
+            return result
         merge = command == "curation" and args[:1] == ["merges"]
         if merge:
             args.pop(0)
@@ -309,6 +323,14 @@ def delivery_cards(runtime, identity, *, review_id=None, verified_owner=False) -
             else:
                 cards.extend(_show(store, who, row) for row in merges)
             store.db.executemany("UPDATE reviews SET sent=1 WHERE id=?", proposals)
+            if review_id in (None, "morning"):
+                from . import morning_review
+                try:
+                    offer = morning_review.delivery(store, who)
+                    if offer:
+                        cards.append(offer)
+                except Exception as error:
+                    _reported(error)
             return cards
     except Exception as error:
         _reported(error)
@@ -363,6 +385,9 @@ def review_callback(runtime, identity, data, *, verified_owner=False) -> dict:
                 raise Unavailable()
             ticket = store.redeem(who.route, "button", data[len(_PREFIX):])
             verb, key = ticket["verb"], ticket["proposal"]
+            if verb.startswith("morning:"):
+                from . import morning_review
+                return morning_review.answer(store, who, ticket)
             rest = json.loads(ticket["remainder"])
             if verb in ("batch", "reject-batch"):
                 if not who.owner or not who.push("merge"):

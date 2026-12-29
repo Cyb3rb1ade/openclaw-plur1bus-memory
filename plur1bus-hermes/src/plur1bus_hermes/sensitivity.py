@@ -46,3 +46,34 @@ def classify_sensitivity(text: str) -> str:
 def is_confidential(text: str, recorded: object = None) -> bool:
     """Respect a persisted verdict and retain the confidentiality rule floor."""
     return recorded == "confidential" or classify_sensitivity(text) == "confidential"
+
+
+def evidence_sensitivity(row: dict, metadata: dict, *, require_verdict: bool = False) -> str | None:
+    """Combine stored verdicts with a floor from every available source and evidence text."""
+    if (require_verdict or "sensitivity" in metadata) and metadata.get("sensitivity") not in SENSITIVITY_LEVELS:
+        return None
+    text = row.get("content") or row.get("text")
+    if not isinstance(text, str) or not text.strip():
+        return None
+    levels = [classify_sensitivity(text)]
+    for record in (row, metadata):
+        if (record.get("sensitivityLost") or record.get("sensitivityAssumed")
+                or record.get("sensitivitySource") in ("assumed", "lost", "unknown")):
+            return None
+        value = record.get("sensitivity")
+        if value not in (None, ""):
+            if value not in SENSITIVITY_LEVELS:
+                return None
+            # The native encoding prompt sees at most 2,000 characters. A
+            # permissive answer cannot certify an unseen tail of a longer card.
+            if (value != "confidential" and record.get("sensitivitySource") == "llm"
+                    and len(text) > 2000):
+                return None
+            levels.append(value)
+        for key in ("text", "content", "summary", "title", "evidenceQuote", "sourceUrl"):
+            evidence = record.get(key)
+            if evidence not in (None, "", text):
+                if not isinstance(evidence, str):
+                    return None
+                levels.append(classify_sensitivity(evidence))
+    return max(levels, key=SENSITIVITY_LEVELS.index)

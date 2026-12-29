@@ -75,6 +75,15 @@ def is_entry_valid_at(entry: dict[str, Any], valid_at: int | None) -> bool:
     return (not start or start <= point) and (not end or point < end)
 
 
+def within_edit_lifetime(entry: dict[str, Any]) -> bool:
+    """Recheck a hard TTL at each edit boundary. Historical validUntil is independent."""
+    raw = entry.get("expiresAt")
+    if raw is None or type(raw) in (int, float) and raw == 0 or raw in ("", "0"):
+        return True
+    expires = normalize_timestamp(raw)
+    return bool(expires) and int(datetime.now(timezone.utc).timestamp() * 1000) < expires
+
+
 def is_entry_live(entry: dict[str, Any], now_ms: int) -> bool:
     """Return false only for a passed hard TTL; 0 means no expiry."""
     expiry = normalize_timestamp(entry.get("expiresAt"))

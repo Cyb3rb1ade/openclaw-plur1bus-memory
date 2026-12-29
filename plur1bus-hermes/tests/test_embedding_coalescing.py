@@ -35,7 +35,7 @@ class EmbeddingCoalescingTests(unittest.TestCase):
         except Exception as error:  # assertions examine the shared failure
             errors.append(error)
 
-    def test_identical_normalized_requests_share_one_compute_and_return_copies(self):
+    def test_identical_exact_requests_share_one_compute_and_return_copies(self):
         calls = 0
         started = threading.Event()
         release = threading.Event()
@@ -45,7 +45,7 @@ class EmbeddingCoalescingTests(unittest.TestCase):
             started.set()
             release.wait(2)
             return [1.0, 2.0]
-        owner = threading.Thread(target=lambda: self.cache.get_or_compute(" same   text ", compute))
+        owner = threading.Thread(target=lambda: self.cache.get_or_compute("same text", compute))
         owner.start()
         self.assertTrue(started.wait(1))
         results, errors = [], []

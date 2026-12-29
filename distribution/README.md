@@ -4,7 +4,7 @@
 **New in 7.12.47-hermes.0:** Graphical macOS setup and guided
 all-profiles/activation defaults. Older assets may still stage the terminal
 `.command` launcher.
-This document describes the `7.29.2-hermes.1` Hermes installer. Portable archives and
+This document describes the `7.29.7-hermes.0` Hermes installer. Portable archives and
 Python wheels are release artifacts; native installer files are platform-
 qualified and must be treated according to the signature/notarization status
 shown in the release asset list and `SHA256SUMS`.
@@ -546,6 +546,16 @@ or when the approved card does not fit, the model compacts the existing body
 first. The new size is checked once. The integrated result is verified and
 saved without a second compaction. Hermes commits both steps together only
 after verifying the approved card and the existing sources.
+
+## Upgrading to 7.29.7
+
+Keep your current profile selection. The matching installer provides Controls for chat commands and owner approvals. Finish any incomplete v1 restore before updating. A v1 conversion that has not been activated needs a fresh preview. Existing active stores remain readable. The installer does not start a conversion.
+
+1. Choose the intended profile in Hermes and open **PLUR1BUS → Settings**. Check the workspace and **Morning delivery** before enabling scheduled reviews. **Alive** can prepare reviews silently for an existing configured workspace. Enabling a job explicitly normally allows announcements. Choose **Silent** to prepare reviews without sending a message. Automatic note imports require separate permission.
+2. In the verified private owner chat use `/plur1bus obsidian morning-review`, `/plur1bus review backlog` or `/plur1bus evening`. The daily job expires outstanding reviews after seven days by default, even with watching off. With no scheduled jobs installed, use the manual commands.
+3. In Desktop use **Models & Storage → Open provider settings** to check the target, profile and storage size. Follow the prompt to stop competing clients. Back up, convert and verify before activating a different text embedding. For interrupted media conversions use **Media → Resume rebuild**. Discarding an unfinished rebuild only removes the temporary vectors for that run.
+
+See the [feature and compatibility review](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/blob/codex/hermes-distribution-7297/docs/audits/hermes-7.29.7-coverage.md) for host-specific limits.
 
 ## Upgrading to 7.29.2
 

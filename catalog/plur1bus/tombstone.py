@@ -44,8 +44,9 @@ def _assert_no_symlink(path: Path, root: Path) -> None:
     for component in path.relative_to(root).parts:
         current /= component
         try:
-            if stat.S_ISLNK(os.lstat(current).st_mode):
-                raise ValueError(f"symlink archive component: {current}")
+            info = os.lstat(current)
+            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+                raise ValueError(f"symlink archive or registry component: {current}")
         except FileNotFoundError:
             continue
 
@@ -86,10 +87,10 @@ def archive_card_atomically(path: Path, card: dict[str, Any]) -> None:
         fd = os.open(temporary, flags, 0o600)
         try:
             with os.fdopen(fd, "wb") as handle:
+                fd = -1
                 handle.write(payload)
                 handle.flush()
                 os.fsync(handle.fileno())
-            fd = -1
         finally:
             if fd >= 0:
                 os.close(fd)
@@ -259,7 +260,41 @@ def tombstone_registry_dir(base_dir: Path) -> Path:
 def _registry_file(base_dir: Path, agent_id: str) -> Path:
     from .validation import safe_agent_id
 
-    return tombstone_registry_dir(base_dir) / f"{safe_agent_id(agent_id)}.jsonl"
+    root = Path(base_dir).expanduser().absolute()
+    path = tombstone_registry_dir(root) / f"{safe_agent_id(agent_id)}.jsonl"
+    _assert_no_symlink(path, root.parent)
+    return path
+
+
+def _regular_file(info):
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError("unsafe tombstone registry file")
+    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size
+
+
+def _registry_text(path: Path) -> str:
+    """Keep CRLF bytes intact so quarantine truncates only the torn record."""
+    with os.fdopen(fcntl.open_existing(path), "rb") as source:
+        version = _regular_file(os.fstat(source.fileno()))
+        text = source.read().decode("utf-8")
+        if version != _regular_file(path.lstat()):
+            raise ValueError("tombstone registry changed during read")
+        return text
+
+
+def _append_registry_line(path: Path, text: str) -> None:
+    """Append a complete UTF-8 line under the agent lock, including at EOF without LF."""
+    with os.fdopen(fcntl.open_lock(path), "r+b") as handle:
+        _regular_file(os.fstat(handle.fileno()))
+        if handle.seek(0, os.SEEK_END):
+            handle.seek(-1, os.SEEK_END)
+            if handle.read(1) != b"\n":
+                text = "\n" + text
+        handle.seek(0, os.SEEK_END)
+        handle.write((text + "\n").encode("utf-8"))
+        handle.flush()
+        os.fsync(handle.fileno())
+    sync_parent(path)
 
 
 @contextmanager
@@ -267,6 +302,7 @@ def _registry_lock(lock_path: Path):
     """Hold the per-agent registry lock across repair and append operations."""
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with os.fdopen(fcntl.open_lock(lock_path), "r+b") as handle:
+        _regular_file(os.fstat(handle.fileno()))
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
         try:
             yield
@@ -286,16 +322,24 @@ def _invalidate_registry_cache(registry_file: Path) -> None:
 def append_tombstone_to_registry(base_dir: Path, agent_id: str, tombstone: dict[str, Any]) -> Path:
     if not is_valid_tombstone(tombstone, agent_id):
         raise ValueError("refusing to append an invalid or foreign tombstone")
-    directory = tombstone_registry_dir(base_dir)
-    directory.mkdir(parents=True, exist_ok=True)
+    from .restore_guard import assert_restore_idle
+
+    assert_restore_idle(base_dir)
     file = _registry_file(base_dir, agent_id)
     with _registry_lock(file.with_name(file.name + ".lock")):
-        if file.exists():
+        assert_restore_idle(base_dir)
+        _registry_file(base_dir, agent_id)
+        try:
+            file.lstat()
+        except FileNotFoundError:
+            existing = None
+        else:
+            existing = _classify_registry_cached(file, agent_id)
+        if existing and existing["corruptLines"]:
+            raise TombstoneRegistryReadError("cannot append to corrupt registry")
+        if existing and existing["tornTail"]:
             _repair_torn_tail_locked(file, agent_id)
-        with file.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(tombstone, ensure_ascii=True, sort_keys=True, default=str) + "\n")
-            handle.flush()
-            os.fsync(handle.fileno())
+        _append_registry_line(file, json.dumps(tombstone, ensure_ascii=True, sort_keys=True, allow_nan=False))
         _invalidate_registry_cache(file)
     return file
 
@@ -325,12 +369,14 @@ def read_tombstone_registry(
     repair_torn_tail: bool = True,
 ) -> dict[str, Any]:
     """Read safely, quarantining only a genuinely incomplete final JSONL line."""
-    file = _registry_file(base_dir, agent_id)
-    if not file.exists():
-        return {"ok": True, "tombstones": [], "corruptLines": 0, "readError": None}
     try:
+        file = _registry_file(base_dir, agent_id)
+        try:
+            file.lstat()
+        except FileNotFoundError:
+            return {"ok": True, "tombstones": [], "corruptLines": 0, "readError": None}
         classified = _classify_registry_cached(file, agent_id)
-    except OSError as error:
+    except (OSError, ValueError) as error:
         return {"ok": False, "tombstones": [], "corruptLines": 0, "readError": str(error)}
     if classified["tornTail"] is None:
         return _registry_result(classified)
@@ -346,7 +392,7 @@ def read_tombstone_registry(
         with _registry_lock(file.with_name(file.name + ".lock")):
             _repair_torn_tail_locked(file, agent_id)
         repaired = _classify_registry_cached(file, agent_id)
-    except OSError as error:
+    except (OSError, ValueError) as error:
         return {
             "ok": False,
             "tombstones": [],
@@ -374,14 +420,14 @@ def _registry_result(classified: dict[str, Any]) -> dict[str, Any]:
 
 
 def _classify_registry_cached(file: Path, agent_id: str) -> dict[str, Any]:
-    stat = file.stat()
+    revision = (*_regular_file(file.lstat()), agent_id)
     key = str(file)
     cached = _registry_cache.get(key)
-    if cached and cached[:3] == (stat.st_mtime_ns, stat.st_size, agent_id):
+    if cached and cached[0] == revision:
         _registry_cache.move_to_end(key)
-        return cached[3]
-    classified = _classify_registry_text(file.read_text(encoding="utf-8"), agent_id)
-    _registry_cache[key] = (stat.st_mtime_ns, stat.st_size, agent_id, classified)
+        return cached[1]
+    classified = _classify_registry_text(_registry_text(file), agent_id)
+    _registry_cache[key] = (revision, classified)
     _registry_cache.move_to_end(key)
     while len(_registry_cache) > _REGISTRY_CACHE_LIMIT:
         _registry_cache.popitem(last=False)
@@ -448,19 +494,23 @@ def _is_incomplete_json_fragment(line: str, error: json.JSONDecodeError) -> bool
 
 def _repair_torn_tail_locked(file: Path, agent_id: str) -> bool:
     """Quarantine a torn tail and truncate the registry while holding its lock."""
-    classified = _classify_registry_text(file.read_text(encoding="utf-8"), agent_id)
+    original = _registry_text(file)
+    classified = _classify_registry_text(original, agent_id)
     torn_tail = classified["tornTail"]
     if torn_tail is None:
         return False
     quarantine = _quarantine_file(file)
     fragment = str(torn_tail["fragment"])
-    existing = quarantine.read_text(encoding="utf-8") if quarantine.exists() else ""
+    try:
+        existing = _registry_text(quarantine)
+    except FileNotFoundError:
+        existing = ""
     if not existing.endswith(fragment + "\n"):
-        with quarantine.open("a", encoding="utf-8") as handle:
-            handle.write(fragment + "\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-    with file.open("r+b") as handle:
+        _append_registry_line(quarantine, fragment)
+    with os.fdopen(fcntl.open_existing(file, writable=True), "r+b") as handle:
+        _regular_file(os.fstat(handle.fileno()))
+        if handle.read() != original.encode("utf-8"):
+            raise ValueError("registry changed before tail repair")
         handle.truncate(int(torn_tail["validLength"]))
         handle.flush()
         os.fsync(handle.fileno())
@@ -472,7 +522,7 @@ _VALID_SCOPES = {"agent-private", "workspace", "user", "chat"}
 _VALID_STATUSES = {"attempted", "committed", "failed"}
 _FINGERPRINT_RE = re.compile(r"^[0-9a-f]{64}$")
 _REGISTRY_CACHE_LIMIT = 50
-_registry_cache: OrderedDict[str, tuple[int, int, str, dict[str, Any]]] = OrderedDict()
+_registry_cache: OrderedDict[str, tuple[tuple, dict[str, Any]]] = OrderedDict()
 
 
 def is_valid_tombstone(parsed: Any, expected_agent_id: str | None = None) -> bool:
@@ -501,7 +551,7 @@ def is_valid_tombstone(parsed: Any, expected_agent_id: str | None = None) -> boo
     if expected_agent_id is not None and agent_id != expected_agent_id:
         return False
     scope = parsed.get("scope")
-    if scope not in _VALID_SCOPES:
+    if not isinstance(scope, str) or scope not in _VALID_SCOPES:
         return False
     # Principal-Bindung: getrimmter, nicht leerer STRING (kein Typ-/Whitespace-Bypass).
     if scope == "workspace" and not (
@@ -528,7 +578,7 @@ def is_valid_tombstone(parsed: Any, expected_agent_id: str | None = None) -> boo
             or _non_empty_string(_acl_value(parsed, "chatId", "chat"))
         ):
             return False
-    if parsed.get("status") not in _VALID_STATUSES:
+    if not isinstance(parsed.get("status"), str) or parsed.get("status") not in _VALID_STATUSES:
         return False
     fingerprint = parsed.get("contentFingerprint")
     if not isinstance(fingerprint, str) or not _FINGERPRINT_RE.fullmatch(fingerprint):
@@ -625,10 +675,11 @@ def find_blocking_tombstone_for_capture(base_dir: Path, opts: dict[str, Any]) ->
             "_diagnostic": f"corrupt lines: {result['corruptLines']}",
         }
     fingerprint = content_fingerprint(text)
+    settled = {t.get("tombstoneId") for t in result["tombstones"] if t["status"] != "attempted"}
     matches = [
-        t
-        for t in result["tombstones"]
-        if t.get("status") == "committed" and t.get("contentFingerprint") and t["contentFingerprint"] == fingerprint
+        t for t in result["tombstones"]
+        if t["contentFingerprint"] == fingerprint and (t["status"] == "committed" or (
+            t["status"] == "attempted" and t.get("tombstoneId") not in settled))
     ]
     for tombstone in matches:
         if tombstone_blocks_capture(tombstone, opts):
@@ -657,10 +708,22 @@ def backfill_committed_tombstone(
     reason: str = "", source_op: str = "forget", archive_ref: str = "", previous_version: str = "",
     scope_key: str = "", acl_bindings: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    existing = find_tombstone_by_origin_id(
-        base_dir, agent_id, str(card.get("id") or ""), scope_key=scope_key,
-    )
-    if existing:
+    exact = [row for row in read_tombstones_from_registry(base_dir, agent_id)
+             if row["memoryId"] == card.get("id") and (not scope_key or row.get("scopeKey") == scope_key)]
+    settled = {row.get("tombstoneId") for row in exact if row["status"] != "attempted"}
+    unfinished = {row.get("tombstoneId"): row for row in exact if row.get("tombstoneId") not in settled}
+    if len(unfinished) > 1:
+        raise ValueError("ambiguous deletion attempts")
+    existing = next((row for row in reversed(exact) if row["status"] == "committed"), None)
+    if existing or unfinished:
+        previous = next(iter(unfinished.values()), existing)
+        if (previous.get("contentFingerprint") != content_fingerprint(card.get("content") or card.get("text"))
+                or archive_ref and previous.get("archivePath") != archive_ref):
+            raise ValueError("recorded deletion belongs to a different source")
+        if unfinished:
+            final = {**previous, "status": "committed"}
+            append_tombstone_to_registry(base_dir, agent_id, final)
+            return {"alreadyCommitted": False, "tombstone": final}
         return {"alreadyCommitted": True, "tombstone": existing}
     tombstone = build_tombstone(
         card=card, agent_id=agent_id, actor=actor, actor_type=actor_type, reason=reason,
@@ -724,20 +787,26 @@ def _archive_card_for_repair(
 
 
 def _memory_store_paths(base_dir: Path, agent_id: str) -> list[Path]:
-    """Return bounded candidate Hermes memory stores without following symlinks."""
-    from .validation import resolve_inside, safe_agent_id
+    """Consult only the active writer of each physical namespace, including switched generations."""
+    from .generation import read_generation
+    from .validation import safe_agent_id
 
     root = Path(base_dir).expanduser().resolve()
     safe_agent = safe_agent_id(agent_id)
-    candidates = [resolve_inside(str(root), "lancedb", safe_agent)]
+    routes = [(None, root / "lancedb" / safe_agent)]
     namespaces = root / "lancedb-namespaces"
-    if namespaces.is_dir() and not namespaces.is_symlink():
-        for child in sorted(namespaces.iterdir())[:64]:
-            if not child.is_dir() or child.is_symlink():
-                continue
-            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", child.name):
-                continue
-            candidates.append(resolve_inside(str(root), "lancedb-namespaces", child.name, safe_agent))
+    _assert_no_symlink(namespaces, root)
+    if namespaces.is_dir():
+        for child in sorted(namespaces.iterdir()):
+            _assert_no_symlink(child, root)
+            if child.is_dir() and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", child.name):
+                routes.append((child.name, child / safe_agent))
+    candidates = []
+    for namespace, canonical in routes:
+        manifest = read_generation(root, safe_agent, namespace)
+        path = Path(manifest["targetRoute"]) if manifest else canonical
+        _assert_no_symlink(path / "memories.lance", root)
+        candidates.append(path)
     return candidates
 
 
@@ -750,7 +819,11 @@ def _lookup_deleted_card(base_dir: Path, agent_id: str, tombstone: dict[str, Any
     memory_id = str(tombstone["memoryId"])
     scope_key = str(tombstone.get("scopeKey") or "")
     matches: list[dict[str, Any]] = []
+    refs = tombstone.get("refs") or {}
+    route = refs.get("route") if isinstance(refs, dict) else None
     for store_path in _memory_store_paths(base_dir, agent_id):
+        if route is not None and store_path.relative_to(base_dir.resolve()).as_posix() != route:
+            continue
         if not store_path.is_dir():
             continue
         database = lancedb.connect(str(store_path))
@@ -762,6 +835,8 @@ def _lookup_deleted_card(base_dir: Path, agent_id: str, tombstone: dict[str, Any
         matches.extend(dict(row) for row in rows)
     if not matches:
         return None
+    if len(matches) != 1:
+        raise ValueError("ambiguous memory identity in active stores")
     deleted = [row for row in matches if str(row.get("status") or "") == "deleted"]
     if len(deleted) != len(matches):
         raise ValueError("a matching card is still recallable or has changed lifecycle")
@@ -781,6 +856,15 @@ def repair_tombstones(
     card_lookup: Any = None,
 ) -> dict[str, Any]:
     """Plan or apply fail-closed repair of interrupted Hermes deletions."""
+    from .writer_lock import writer_lock
+
+    if apply:
+        with writer_lock(base_dir):
+            return _repair_tombstones_locked(base_dir, agent_id, apply, card_lookup)
+    return _repair_tombstones_locked(base_dir, agent_id, apply, card_lookup)
+
+
+def _repair_tombstones_locked(base_dir, agent_id, apply, card_lookup):
     from .validation import safe_agent_id
 
     safe_agent = safe_agent_id(agent_id)
@@ -844,6 +928,8 @@ def repair_tombstones(
         if "failed" in statuses or attempted is None:
             continue
         try:
+            if not tombstone_id or attempted.get("sourceOp") != "forget":
+                raise ValueError("unidentified deletion intent")
             archive = _archive_card_for_repair(Path(base_dir), safe_agent, attempted)
             current = lookup(attempted)
             if not isinstance(current, dict):
@@ -853,6 +939,8 @@ def repair_tombstones(
                     raise ValueError(f"deleted card {field} mismatch")
             if str(current.get("status") or "") != "deleted":
                 raise ValueError("matching card is not deleted")
+            if {**current, "status": "active"} != archive:
+                raise ValueError("deleted card differs from its archived source")
             if content_fingerprint(current.get("content") or current.get("text") or "") != str(
                 attempted.get("contentFingerprint") or ""
             ):

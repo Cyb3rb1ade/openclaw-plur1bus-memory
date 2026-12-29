@@ -29,16 +29,17 @@ class EmbeddingBatchCoalescingTests(unittest.TestCase):
                 errors.append(error)
         return threading.Thread(target=run)
 
-    def test_batch_deduplicates_normalized_keys_and_preserves_input_order(self):
+    def test_batch_deduplicates_exact_keys_and_preserves_input_order(self):
         calls = []
         def compute(texts):
             calls.append(list(texts))
             return [[float(index), float(index + 10)] for index, _text in enumerate(texts)]
         result = self.cache.get_or_compute_many([" alpha ", "alpha", "beta", "alpha"], compute)
-        self.assertEqual(calls, [[" alpha ", "beta"]])
-        self.assertEqual(result, [[0.0, 10.0], [0.0, 10.0], [1.0, 11.0], [0.0, 10.0]])
+        self.assertEqual(calls, [[" alpha ", "alpha", "beta"]])
+        self.assertEqual(result, [[0.0, 10.0], [1.0, 11.0], [2.0, 12.0], [1.0, 11.0]])
         result[0][0] = 99
-        self.assertEqual(self.cache.get("alpha"), [0.0, 10.0])
+        self.assertEqual(self.cache.get(" alpha "), [0.0, 10.0])
+        self.assertEqual(self.cache.get("alpha"), [1.0, 11.0])
 
     def test_overlapping_batches_and_single_publish_before_waiting(self):
         first_started, release_first, second_started = threading.Event(), threading.Event(), threading.Event()

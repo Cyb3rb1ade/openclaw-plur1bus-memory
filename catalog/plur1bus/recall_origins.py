@@ -45,7 +45,7 @@ def _comparable_text(row):
 
 
 def _origin(row):
-    return (row.get("_namespace"), row.get("scopeKey"), row.get("sourceRole"),
+    return (row.get("_namespace"), row.get("agentId"), row.get("scopeKey"), row.get("sessionId"), row.get("sourceRole"),
             str(row.get("sourceTurnId") or "").strip())
 
 
@@ -69,6 +69,46 @@ def prefer_whole_rows(rows, hydrated=()):
         if marker not in emitted:
             emitted.add(marker)
             result.append(row)
+    return result
+
+
+def additional_recall_rows(primary, candidates, *, group_cap=2, namespace=None):
+    """Keep supplements additive across every read path, including late lens hits."""
+    from .adaptive_width import recall_group
+    from collections import Counter
+    result = []
+    known = set()
+    prior = []
+    groups = Counter()
+
+    def index(row):
+        known.add((row.get("_namespace") or namespace, row.get("id")))
+        group = recall_group(row)
+        if group:
+            groups[group] += 1
+        prior.append((_origin(row), _comparable_text(row), row))
+
+    for row in primary:
+        index(row)
+    for row in candidates:
+        if not row.get("id") or (row.get("_namespace") or namespace, row["id"]) in known:
+            continue
+        if namespace and not row.get("_namespace"):
+            row = dict(row, _namespace=namespace)
+        group = recall_group(row)
+        if group and groups[group] >= group_cap:
+            continue
+        origin, text = _origin(row), _comparable_text(row)
+        if text and any(
+            other_text and (text == other_text or
+                            (origin[-1] and origin == other_origin and
+                             (f" {text} " in f" {other_text} " or f" {other_text} " in f" {text} ")))
+            and not has_disjoint_validity_windows(other, row)
+            for other_origin, other_text, other in prior
+        ):
+            continue
+        result.append(row)
+        index(row)
     return result
 
 
@@ -112,8 +152,8 @@ def merge_turn_parts(rows):
         for rank in sorted(ranks, key=lambda index: (normalize_timestamp(rows[index].get("createdAt")), index)):
             text = str(rows[rank].get("content") or "")
             comparable = " ".join(text.casefold().split())
-            if comparable and not any(comparable in prior for _, prior in parts):
-                parts = [(part, prior) for part, prior in parts if prior not in comparable]
+            if comparable and not any(f" {comparable} " in f" {prior} " for _, prior in parts):
+                parts = [(part, prior) for part, prior in parts if f" {prior} " not in f" {comparable} "]
                 parts.append((text, comparable))
         content = "\n\n".join(text for text, _ in parts)
         if content and len(content) <= 60_000:
@@ -122,7 +162,7 @@ def merge_turn_parts(rows):
     return [replacements.get(rank, row) for rank, row in enumerate(rows) if rank not in absorbed]
 
 
-def annotate_volatile_state(text, row, now_ms, config):
+def annotate_volatile_state(text, row, now_ms, config, timezone_name="UTC"):
     """Date old operational-state phrases in the prompt using capture time alone."""
     options = config if isinstance(config, dict) else {}
     if config is False or options.get("enabled") is False:
@@ -157,19 +197,25 @@ def annotate_volatile_state(text, row, now_ms, config):
             break
     if not inserts:
         return text, False
-    date = datetime.fromtimestamp(observed / 1000, tz=timezone.utc).strftime("%d.%m.%Y")
+    try:
+        from .recall_calendar import local_stamp
+        date = local_stamp(datetime.fromtimestamp(observed / 1000, tz=timezone.utc), timezone_name).strftime("%d.%m.%Y")
+    except (OverflowError, OSError, ValueError):
+        return text, False
     for end in reversed(inserts):
         text = text[:end] + f" [Stand {date}]" + text[end:]
     return text, True
 
 
-def created_at_label(row) -> str:
+def created_at_label(row, timezone_name="UTC") -> str:
     """Render only an actual capture timestamp, independent of claim validity."""
     stamp = normalize_timestamp(row.get("createdAt"))
     if not stamp:
         return ""
     try:
-        return f'[created-at={datetime.fromtimestamp(stamp / 1000, tz=timezone.utc).isoformat()}]'
+        from .recall_calendar import local_stamp
+        moment = local_stamp(datetime.fromtimestamp(stamp / 1000, tz=timezone.utc), timezone_name)
+        return f'[created-at={moment.isoformat()}]'
     except (OverflowError, OSError, ValueError):
         return ""
 

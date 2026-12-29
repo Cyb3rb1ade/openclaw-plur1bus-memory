@@ -10,6 +10,7 @@ import os
 import shutil
 import tempfile
 import time
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -72,6 +73,13 @@ def _key(record, index):
     scope = str(record.get("scopeKey") or "")
     if record.get("id") is not None:
         return scope, "id", str(record["id"])
+    proposal_id = record.get("proposalId")
+    if isinstance(proposal_id, str) and len(proposal_id) == 36:
+        try:
+            if str(uuid.UUID(proposal_id)) == proposal_id:
+                return scope, "proposal", proposal_id
+        except ValueError:
+            return scope, "line", index
     if record.get("source") is not None and record.get("target") is not None:
         return scope, "edge", str(record["source"]), str(record["target"]), str(record.get("type") or "")
     return scope, "line", index
@@ -213,8 +221,15 @@ class NeoRetention:
             _check_path(self.data_dir, path)
             path.parent.mkdir(parents=True, exist_ok=True)
             count = self._count(path)
-            with path.open("ab") as handle:
-                handle.write(record)
+            with path.open("a+b") as handle:
+                # A partial append (for example after a full disk) may have
+                # lost its newline. Preserve the old bytes and start cleanly.
+                separator = b""
+                if handle.seek(0, os.SEEK_END):
+                    handle.seek(-1, os.SEEK_END)
+                    if handle.read(1) != b"\n":
+                        separator = b"\n"
+                handle.write(separator + record)
             self._counts[path] = (path.stat(), count + 1)
             if count + 1 > self.hard:
                 self._prune(path, soft=self.hard, clean_injected=False)

@@ -218,33 +218,50 @@ def assign_short_refs(ids: list[str], min_len: int = SHORT_REF_MIN_LEN) -> dict[
     unabhängig von der Eingabereihenfolge: jede Referenz ist das kürzeste Suffix
     (min. ``min_len`` Hex-Zeichen), das exakt eine der UUIDs trifft."""
     result: dict[str, str] = {}
-    entries = [(memory_id, _uuid_hex(memory_id)) for memory_id in ids]
-    taken_fallback: set[str] = set()
-
-    for index, (memory_id, hex_value) in enumerate(entries):
-        if len(hex_value) == 32 and _HEX_SUFFIX_RE.fullmatch(hex_value):
-            others = [
-                other_hex
-                for other_index, (_, other_hex) in enumerate(entries)
-                if other_index != index
-                and len(other_hex) == 32
-                and _HEX_SUFFIX_RE.fullmatch(other_hex)
-            ]
-            result[memory_id] = _shortest_unique_suffix_among(hex_value, others, min_len)
-        else:
-            base = re.sub(r"[^0-9a-f]", "", hex_value)[-max(1, min_len):] or "mem"
+    # After sorting reversed hex values, the only possible longest shared
+    # suffix is with one of the two immediate neighbors.
+    entries = sorted(((_uuid_hex(key), key) for key in ids), key=lambda pair: pair[0][::-1])
+    valid = [(value, key) for value, key in entries if len(value) == 32 and _HEX_SUFFIX_RE.fullmatch(value)]
+    for index, (value, key) in enumerate(valid):
+        neighbors = [other for other, _ in valid[max(0, index - 1):index] + valid[index + 1:index + 2]]
+        result[key] = _shortest_unique_suffix_among(value, neighbors, min_len)
+    used = set(result.values())
+    for value, key in entries:
+        if key not in result:
+            base = re.sub(r"[^0-9a-f]", "", value)[-max(1, min_len):] or "mem"
             candidate = base
             n = 0
-            while candidate in taken_fallback and n < 10000:
+            while candidate in used:
                 n += 1
                 candidate = f"{base}{n:x}"
-            taken_fallback.add(candidate)
-            result[memory_id] = candidate
+            used.add(candidate)
+            result[key] = candidate
     return result
 
 
+def bind_critical_ref(memory_id: str, suffix: str) -> str:
+    """Pin generated actions to the original UUID without changing manual suffix lookup."""
+    card = uuid.UUID(memory_id)
+    if not re.fullmatch(r"[0-9a-f]{5,32}", suffix.lower()) or not card.hex.endswith(suffix.lower()):
+        raise ValueError("critical suffix does not identify the card")
+    token = base64.urlsafe_b64encode(card.bytes).decode("ascii").rstrip("=")
+    return f"{suffix.lower()}.{token}"
+
+
 def normalize_short_ref(input_: str, min_len: int = SHORT_REF_MIN_LEN) -> dict[str, Any]:
-    raw = str(input_ or "").strip().lower()
+    text = str(input_ or "").strip()
+    bound = re.fullmatch(r"([a-fA-F0-9]{5,32})\.([a-zA-Z0-9_-]{22})", text)
+    if bound:
+        suffix, token = bound.groups()
+        try:
+            card = uuid.UUID(bytes=base64.urlsafe_b64decode(token + "=="))
+            canonical = bind_critical_ref(str(card), suffix)
+        except ValueError:
+            return {"ok": False, "error": "invalid_format"}
+        if canonical != f"{suffix.lower()}.{token}":
+            return {"ok": False, "error": "invalid_format"}
+        return {"ok": True, "value": str(card), "kind": "uuid"}
+    raw = text.lower()
     if len(raw) == 36 and _UUID_RE.fullmatch(raw):
         return {"ok": True, "value": raw, "kind": "uuid"}
     if len(raw) < min_len or len(raw) > 32:

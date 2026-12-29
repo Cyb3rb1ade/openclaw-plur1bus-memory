@@ -252,8 +252,8 @@ class ScopeJobSecurityTests(unittest.TestCase):
             )
             domain.run_dynamics = lambda **_kwargs: {"changed": 0}
             table = _Table([
-                self._row(MEMORY_A, binding, "same"),
-                self._row(MEMORY_B, binding, "same"),
+                {**self._row(MEMORY_A, binding, "same"), "sourceRole": "user"},
+                {**self._row(MEMORY_B, binding, "same"), "sourceRole": "user"},
             ])
 
             first = domain.run_consolidation(table)

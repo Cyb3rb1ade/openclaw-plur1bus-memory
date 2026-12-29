@@ -66,7 +66,6 @@ class DurableMergeTests(unittest.TestCase):
         d, r = self.make()
         other = Plur1busRuntime(Path(d.name), r.config, "main")
         other._embedding.embed = r._embedding.embed
-        other._domain.on_memory = r._domain.on_memory
         try:
             r._remember("alpha facts", "s", "user")
             p = r.create_merge_proposal("beta facts", "s")
@@ -118,7 +117,6 @@ class DurableMergeTests(unittest.TestCase):
     def make(self):
         d=tempfile.TemporaryDirectory(); r=Plur1busRuntime(Path(d.name), {"merging":{"enabled":True},"embedding":{"dimensions":2}}, "main")
         r._embedding.embed=lambda _t, purpose="passage":[.1,.2]
-        r._domain.on_memory=lambda *_a,**_k:None
         return d,r
     def test_success_and_idempotent_retry(self):
         d,r=self.make()

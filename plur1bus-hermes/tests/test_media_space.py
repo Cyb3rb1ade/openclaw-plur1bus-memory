@@ -287,8 +287,12 @@ def test_reembed_refuses_stale_copy(tmp_path, settings, space, change):
             space.action("delete", {"confirm": True, "id": item["id"]})
             space.ingest(png())  # Same count and digest, new UUID.
         elif change == "generation":
-            space.action("reembed", {"confirm": True})
-            space.action("discard", {"confirm": True})  # Same model, newer generation.
+            # A second current client is stopped before inference. A pre-upgrade
+            # writer can still commit a newer generation with the same model.
+            with pytest.raises(ValidationError, match="in progress"):
+                space.action("reembed", {"confirm": True})
+            with sqlite3.connect(next(tmp_path.rglob("media.sqlite3")), timeout=0) as db:
+                db.execute("INSERT INTO audit(at,operation,count) VALUES(1,'reembed',1),(2,'discard',1)")
         else:
             with sqlite3.connect(next(tmp_path.rglob("media.sqlite3")), timeout=0) as db:
                 if change == "digest":
@@ -451,15 +455,17 @@ def test_stale_restore_refuses_and_resumed_restore_carries_profile_media(tmp_pat
     assert space.search("red")[0]["id"] == added
 
 
-def test_explicit_media_snapshot_restores_prior_media(tmp_path, space):
+def test_explicit_media_snapshot_restores_only_surviving_prior_media(tmp_path, space):
     from plur1bus_hermes import snapshot
     data = tmp_path.resolve()
     destination = data.with_name(data.name + ".backup")
     original = space.ingest(png())
+    survivor = space.ingest(png(2))
     plan = snapshot.plan_export([data], [], destination, include_media=True)
     snapshot.export_snapshot([data], [], destination, confirmation=plan["confirmation"], stopped=True, include_media=True)
     space.action("delete", {"id": original["id"], "confirm": True})
     space.ingest(wav())
     plan = snapshot.plan_restore(destination, [data], [])
     snapshot.restore_snapshot(destination, [data], [], confirmation=plan["confirmation"], stopped=True)
-    assert [row["id"] for row in space.search("red")] == [original["id"]]
+    assert [row["id"] for row in space.search("red")] == [survivor["id"]]
+    assert space.status()["archived"] == 1

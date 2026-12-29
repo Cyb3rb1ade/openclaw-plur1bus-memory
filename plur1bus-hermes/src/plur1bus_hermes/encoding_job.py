@@ -9,6 +9,7 @@ from typing import Any
 
 from .encoding import encoding_prompt, normalize_importance_status, refine_patch
 from .dynamics import reinforce_metadata
+from .evidence_scope import exact_owner
 from .llm_backend import EmptyLlmResponse, InvalidLlmResponse
 from .validation import safe_memory_id
 from .writer_lock import writer_lock
@@ -275,32 +276,48 @@ def run_encoding(domain: Any, memories: Any, *, acl_bindings: Any = None, scope_
 
 
 def reinforce_recall(domain: Any, rows: list[dict], *, acl_bindings: Any = None) -> None:
-    """Best-effort usage updates off the recall hot path; foreign namespaces untouched."""
+    """Credit only an exact delivered card revision in its original writer and chat."""
     try:
         selector = domain._scope_selector(acl_bindings=acl_bindings)
-        owned = [row for row in rows if row.get("agentId") == domain.agent_id
-                 and row.get("scopeKey") == selector.scope_key]
-        if not owned:
+        if not rows or selector.own is not None:
             return
         with writer_lock(domain.data_dir):
-            table = domain._metadata_table()
-            memories = domain._memory_table()
+            namespace = domain._maintenance_writer()
+            table, memories = domain._metadata_table(), domain._memory_table()
             if table is None or memories is None:
                 return
-            # Do not accidentally credit an equal ID from a separately authorized
-            # shared-pool or legacy namespace to the current private namespace.
-            selected = domain._metadata_rows_by_ids(selector, [str(row.get("id") or "") for row in owned])
-            if not selected["complete"]:
-                return
-            for row in selected["rows"]:
-                metadata = domain._metadata_json(row)
-                if metadata.get("status", "active") != "active":
+            seen = set()
+            for shown in rows:
+                if (not isinstance(shown, dict) or shown.get("_namespace") != namespace
+                        or shown.get("agentId") != selector.agent_id or shown.get("scopeKey") != selector.scope_key
+                        or not exact_owner(shown, selector)):
                     continue
-                memory_id = safe_memory_id(row["id"])
-                current = memories.search().where(selector.where(f" AND id = '{memory_id}' AND status = 'active'")).limit(2).to_list()
-                if (len(current) != 1 or current[0].get("content") != metadata.get("text")
-                        or not domain._automation_rows(current, selector)):
+                try:
+                    memory_id = safe_memory_id(shown.get("id"))
+                except ValueError:
                     continue
-                update_cas(domain, table, selector, row, reinforce_metadata(metadata, int(time.time() * 1000)))
+                if memory_id in seen or memory_id != shown.get("id"):
+                    continue
+                # Include archived/deleted copies in the ambiguity check. Looking
+                # only at active copies could silently credit a reused ID.
+                where = selector.where(f" AND id = '{memory_id}'")
+                current = memories.search().where(where).limit(2).to_list()
+                if len(current) != 1 or not domain._automation_rows(current, selector):
+                    continue
+                card = current[0]
+                if (not exact_owner(card, selector) or not shown.get("content")
+                        or any(card.get(field) != shown.get(field) for field in (
+                            "content", "status", "sessionId", "sourceRole", "sourceTurnId", "chunkGroupId",
+                            "createdAt", "versionCreatedAt", "validFrom", "validUntil", "expiresAt", "scopeKey"))):
+                    continue
+                matches = table.search().where(where).limit(2).to_list()
+                if len(matches) != 1 or matches[0].get("scopeKey") != card["scopeKey"]:
+                    continue
+                verified = domain._dynamics_verified_row(matches[0], selector)
+                if not verified or verified[1].get("text") != card.get("content"):
+                    continue
+                seen.add(memory_id)
+                updated = reinforce_metadata(verified[1], int(time.time() * 1000))
+                update_cas(domain, table, selector, matches[0], updated)
     except Exception as error:
         LOGGER.warning("recall reinforcement deferred: %s", type(error).__name__)

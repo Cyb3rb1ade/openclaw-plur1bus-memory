@@ -6,6 +6,7 @@ import base64
 import binascii
 import hashlib
 import http.client
+import io
 import json
 from html import escape
 import copy
@@ -35,6 +36,7 @@ from .chunking import capture_options, capture_rows
 from .experience import ExperienceGate
 from .credentials import profile_secret
 from .critical import can_use_for_automation, critical_recall_clause, is_withheld_from_recall
+from .memory_kind import exclude_wiki, memory_card, memory_clause, wiki_entry
 from .evidence_scope import consistent_owner
 from .decision_endpoint import _address_kind, endpoint_for
 from .domain import Plur1busDomain
@@ -49,14 +51,16 @@ from .epistemic import (
 from .inject_budget import apply_global_inject_budget, trim_memory_items
 from .recall_origins import (
     CHRONOLOGICAL_SCOPE_NOTE, VOLATILE_STATE_NOTE, annotate_volatile_state,
-    chronological_display_order, created_at_label, merge_turn_parts, prefer_whole_rows,
+    additional_recall_rows, chronological_display_order, created_at_label, merge_turn_parts, prefer_whole_rows,
     query_matched_excerpt, recall_text, relative_time_note,
 )
+from .recall_phases import RecallPhases
 from .recall_quality import apply_stale_assistant_weighting
 from .scope_arm import find_scope_candidates, reserve_scope_slots
 from .feature_profiles import targeted_recall_arm
 from .adaptive_width import recall_group, select_recall_width
 from .recall_neighbors import find_recall_neighbors
+from .read_versions import newest_rows, search_unique_page
 from .llm_cache import LlmResultCache
 from .semantic_input import prepare_semantic_input
 from .namespaces import (
@@ -89,6 +93,7 @@ from .valid_time import (
     normalize_validity_window,
     validity_label,
     validity_where_clause,
+    within_edit_lifetime,
 )
 from .runtime_scheduler import AdmissionRejected, BoundedExecutor
 from .durable_merge import build_proposal, persist_proposal
@@ -169,6 +174,16 @@ def _retrieval_endpoint(url: str) -> SplitResult:
     return parsed
 
 
+class RetrievalHTTPError(OSError):
+    """Carry only safe retry information from a failed model request."""
+
+    def __init__(self, response):
+        super().__init__("retrieval HTTP request refused")
+        self.status_code = response.status
+        self.headers = {k.lower(): v for k, v in response.getheaders()
+                        if k.lower() in {"retry-after", "retry-after-ms"} and len(v) <= 128}
+
+
 @contextmanager
 def _open_retrieval(request: urllib.request.Request, *, timeout: float):
     """POST once to the checked host. Direct connections use no environment proxy or redirect handler."""
@@ -202,25 +217,50 @@ def _open_retrieval(request: urllib.request.Request, *, timeout: float):
                 LOGGER.debug("Retrieval connection failed, trying the next checked address")
 
     connection._create_connection = connect_checked
+    timer = None
     try:
         connection.connect()
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError
-        connection.sock.settimeout(remaining)
+        # Read timeouts alone reset on each byte. Enforce one absolute deadline
+        # across headers and body, even when the peer sends trickles forever.
+        transport = connection.sock
+        transport.settimeout(remaining)
+        def expire():
+            try:
+                transport.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                LOGGER.debug("retrieval transport already closed at deadline")
+        timer = threading.Timer(remaining, expire)
+        timer.daemon = True
+        timer.start()
         connection.request("POST", parsed.path, body=request.data, headers=dict(request.header_items()))
         with connection.getresponse() as response:
             if not 200 <= response.status < 300:
-                raise OSError("retrieval HTTP request refused")
-            yield response
+                raise RetrievalHTTPError(response)
+            limit = 32 * 1024 * 1024
+            expected = response.length
+            if expected is not None and expected > limit:
+                raise OSError("retrieval response too large")
+            body = response.read(limit + 1)
+            if time.monotonic() >= deadline:
+                raise TimeoutError("retrieval request deadline reached")
+            if len(body) > limit or expected is not None and len(body) != expected:
+                raise OSError("retrieval response length invalid")
+            timer.cancel()
+            with io.BytesIO(body) as stream:
+                yield stream
     finally:
+        if timer is not None:
+            timer.cancel()
         connection.close()
 
 
 def _omlx_config(config: dict[str, Any]) -> dict[str, Any]:
     """Apply safe local oMLX defaults without persisting a credential."""
     base_url = str(config.get("baseUrl") or OMLX_BASE_URL)
-    local_default = config.get("provider") == "omlx" or base_url.startswith("http://127.0.0.1:")
+    local_default = config.get("provider") == "omlx" and base_url.rstrip("/") == OMLX_BASE_URL
     return {
         **config,
         "baseUrl": base_url,
@@ -327,18 +367,34 @@ class EmbeddingBackend:
         from .litert_embedding import LiteRTEmbedding
         return LiteRTEmbedding(self.config).embed_media(kind, data)
 
+    def _fallback_vectors(self, primary_error, texts, purpose):
+        """A remote replacement must declare its own access to the same vector space."""
+        fallback = self.config.get("fallback")
+        if not isinstance(fallback, dict) or self.config.get("guardOwnEndpoint"):
+            raise primary_error
+        fallback = dict(fallback)
+        if fallback.get("provider") in {"openai-compatible", "omlx"}:
+            for field in ("model", "dimensions", "queryInstruction", "encodingFormat"):
+                if field in self.config:
+                    if field in fallback and fallback[field] != self.config[field]:
+                        raise primary_error
+                    fallback[field] = self.config[field]
+            if not fallback.get("apiKey") and not fallback.get("apiKeyEnv"):
+                fallback["apiKeyEnv"] = "PLUR1BUS_EMBEDDING_FALLBACK_API_KEY"
+        try:
+            vectors = [self._embed_with(fallback, text, purpose=purpose) for text in texts]
+        except Exception as fallback_error:
+            raise primary_error from fallback_error
+        primary_dimensions = self.config.get("dimensions")
+        if primary_dimensions is not None and any(len(vector) != int(primary_dimensions) for vector in vectors):
+            raise ValidationError("embedding fallback returned incompatible dimensions")
+        return vectors
+
     def _embed_one_uncached(self, text: str, *, purpose: str) -> list[float]:
         try:
             return self._embed_with(self.config, text, purpose=purpose)
         except Exception as primary_error:
-            fallback = self.config.get("fallback")
-            if not isinstance(fallback, dict):
-                raise primary_error
-            vector = self._embed_with(fallback, text, purpose=purpose)
-            primary_dimensions = int(self.config.get("dimensions", len(vector)))
-            if len(vector) != primary_dimensions:
-                raise ValidationError("embedding fallback returned incompatible dimensions")
-            return vector
+            return self._fallback_vectors(primary_error, [text], purpose)[0]
 
     def embed_many(self, texts: list[str], *, purpose: str = "passage") -> list[list[float]]:
         """Embed a batch through oMLX when possible, preserving input order.
@@ -368,12 +424,7 @@ class EmbeddingBackend:
             try:
                 return self._embed_omlx_many(self.config, missing_texts, purpose=purpose)
             except Exception as primary_error:
-                fallback = self.config.get("fallback")
-                if not isinstance(fallback, dict):
-                    raise primary_error
-                return [
-                    self._embed_with(fallback, text, purpose=purpose) for text in missing_texts
-                ]
+                return self._fallback_vectors(primary_error, missing_texts, purpose)
         return self._cache.get_or_compute_many(texts, compute_many, purpose)
 
     def close(self) -> None:
@@ -514,7 +565,13 @@ class EmbeddingBackend:
                 payload = json.loads(response.read().decode("utf-8"))
         except (OSError, http.client.HTTPException):
             raise RuntimeError("remote embedding request failed") from None
-        raw = payload["data"][0]["embedding"]
+        results = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(results, list) or len(results) != 1 or not isinstance(results[0], dict):
+            raise ValidationError("remote embedding returned an invalid batch")
+        index = results[0].get("index", 0)
+        if type(index) is not int or index != 0:
+            raise ValidationError("remote embedding returned an invalid index")
+        raw = results[0].get("embedding")
         if isinstance(raw, str) and encoding == "base64":
             try:
                 # The native endpoint encodes IEEE-754 single precision
@@ -566,7 +623,18 @@ class EmbeddingBackend:
         values = payload.get("data")
         if not isinstance(values, list) or len(values) != len(texts):
             raise RuntimeError("oMLX returned an incomplete embedding batch")
-        indexed = sorted(values, key=lambda item: int(item.get("index", 0)))
+        if any(not isinstance(item, dict) for item in values):
+            raise ValidationError("invalid embedding batch")
+        indexed = values
+        if any("index" in item for item in values):
+            indices = [item.get("index") for item in values]
+            if any(type(i) is not int for i in indices) or sorted(indices) != list(range(len(values))):
+                raise ValidationError("invalid embedding batch indices")
+            indexed = sorted(values, key=lambda item: item["index"])
+        if any(not isinstance(item.get("embedding"), list) or not item["embedding"]
+               or any(type(v) not in (float, int) or not math.isfinite(v) for v in item["embedding"])
+               for item in indexed):
+            raise ValidationError("invalid embedding batch vector")
         vectors = [[float(value) for value in item["embedding"]] for item in indexed]
         expected = int(settings.get("dimensions", len(vectors[0])))
         if any(len(vector) != expected for vector in vectors):
@@ -619,10 +687,12 @@ class RerankerBackend:
         try:
             return self._rerank_with(self.config, query, rows)
         except Exception as primary_error:
+            if self.config.get("fallbackOnError") is False:
+                raise
             if self.config.get("fallbackProvider") != "local-transformers":
                 # Native ONNX is intentionally fail-open: a bad optional local
                 # accelerator must never suppress otherwise valid recall rows.
-                LOGGER.warning("reranker primary (%s) failed; returning unreranked results", primary_error)
+                LOGGER.warning("reranker primary (%s) failed; returning unreranked results", type(primary_error).__name__)
                 return original
             try:
                 return self._rerank_with({"provider": "local-transformers", "model": self.config.get("fallbackModel", "BAAI/bge-reranker-v2-m3")}, query, rows)
@@ -630,8 +700,8 @@ class RerankerBackend:
                 # JS parity (reranker-chained): fail open with unreranked rows.
                 LOGGER.warning(
                     "reranker primary (%s) and local fallback (%s) failed; returning unreranked results",
-                    primary_error,
-                    fallback_error,
+                    type(primary_error).__name__,
+                    type(fallback_error).__name__,
                 )
                 return original
 
@@ -745,10 +815,12 @@ class RerankerBackend:
         ranking = payload.get("results", [])
         scores: dict[int, float] = {}
         for entry in ranking:
-            if isinstance(entry, dict) and isinstance(entry.get("index"), int):
+            if isinstance(entry, dict) and type(entry.get("index")) is int:
                 index = entry["index"]
-                if 0 <= index < len(rows) and index not in scores:
-                    scores[index] = float(entry.get("relevance_score", entry.get("score", 0)))
+                score = entry.get("relevance_score", entry.get("score"))
+                if (0 <= index < len(rows) and index not in scores
+                        and type(score) in (int, float) and math.isfinite(score)):
+                    scores[index] = float(score)
         if len(scores) != len(rows):
             raise RuntimeError("oMLX reranker returned an incomplete ranking")
         return sorted(
@@ -756,6 +828,33 @@ class RerankerBackend:
             key=lambda row: row["rerankScore"],
             reverse=True,
         )
+
+
+class PreparedRecall(str):
+    """A speculative result; usage and cooldown are committed at host handoff."""
+
+    def __new__(cls, text, runtime, credits, signal):
+        result = super().__new__(cls, text)
+        result._delivery_lock = threading.Lock()
+        result._pending = (weakref.ref(runtime), credits, signal)
+        return result
+
+    def acknowledge(self):
+        with self._delivery_lock:
+            pending, self._pending = self._pending, None
+        if pending is None:
+            return
+        owner, credits, signal = pending
+        runtime = owner()
+        if runtime is None or runtime._closing or runtime._closed:
+            return
+        if signal is not None:
+            runtime._domain.acknowledge_reactivation(signal)
+        if credits:
+            try:
+                runtime._executor.submit(runtime._reinforce_recall, credits)
+            except Exception as error:
+                LOGGER.debug("usage reinforcement not queued: %s", type(error).__name__)
 
 
 class Plur1busRuntime:
@@ -1400,7 +1499,7 @@ class Plur1busRuntime:
 
     def recall(self, query: str, limit: int | None = None, explain: bool = False, *, valid_at: Any = None,
                session_id: str = "", full_text: bool = False, automatic: bool = False,
-               timeout_seconds: float = 7.0) -> str:
+               timeout_seconds: float = 7.0, defer_delivery: bool = False) -> str:
         """Pin storage for the whole synchronous read, including late host prefetches."""
         if self._closing or self._closed:
             return ""
@@ -1409,8 +1508,12 @@ class Plur1busRuntime:
         try:
             if self._closing or self._closed:
                 return ""
-            return self._recall(query, limit, explain, valid_at=valid_at, session_id=session_id,
-                                full_text=full_text, automatic=automatic, timeout_seconds=timeout_seconds)
+            response = self._recall(query, limit, explain, valid_at=valid_at, session_id=session_id,
+                                    full_text=full_text, automatic=automatic, timeout_seconds=timeout_seconds)
+            if not defer_delivery and isinstance(response, PreparedRecall):
+                response.acknowledge()
+                return str(response)
+            return response
         finally:
             lease.close()
 
@@ -1495,6 +1598,7 @@ class Plur1busRuntime:
                 timeout_seconds: float = 7.0) -> str:
         """Recall active, unexpired memories, optionally at an asserted valid time."""
         started_at = time.monotonic()
+        phases = RecallPhases(LOGGER, started_at)
         parsed_valid_at = None
         if valid_at is not None:
             parsed_valid_at = normalize_timestamp(valid_at)
@@ -1508,12 +1612,14 @@ class Plur1busRuntime:
             original_length = len(raw_query)
             timeout = min(7.0, timeout_seconds) if math.isfinite(timeout_seconds) and timeout_seconds > 0 else 7.0
             reserve = min(timeout / 2, max(1.5, min(3.0, timeout / 4)))
-            recall_deadline = time.monotonic() + timeout
+            recall_deadline = started_at + timeout
             embedding_deadline = recall_deadline - reserve
             is_echo = query_echo_matcher(raw_query)
         else:
             prepared = prepare_semantic_input(query)
             if prepared["requiresSource"]:
+                phases.mark("setupMs")
+                phases.finish()
                 return str(prepared["message"])
             semantic_query = str(prepared["text"])
             original_length = prepared["originalLength"]
@@ -1531,8 +1637,9 @@ class Plur1busRuntime:
         multi_deadline = embedding_deadline
         if identities.active and multi_deadline is None:
             budget = min(7.0, timeout_seconds) if math.isfinite(timeout_seconds) and timeout_seconds > 0 else 7.0
-            multi_deadline = time.monotonic() + budget
+            multi_deadline = started_at + budget
 
+        phases.mark("setupMs")
         lexical_task = None
         lexical_deadline = None
         lexical_config = None
@@ -1545,18 +1652,20 @@ class Plur1busRuntime:
                 lambda text: self._lexical_recall_groups(text, lexical_config.top_k,
                                                          parsed_valid_at, lexical_deadline),
             )
+            phases.mark("lexicalMs")
 
         def encode_queries(raw, prepared):
             if identities.active:
                 vectors = identities.query_vectors(raw, prepared, self._embedding,
-                    self._recall_embedding_executor.submit, multi_deadline, clean_text=automatic)
+                    self._recall_embedding_executor.submit, min(multi_deadline, time.monotonic() + .4),
+                    clean_text=automatic)
                 return vectors.get(identities.primary), vectors
             vector = (self._automatic_embedding(prepared, embedding_deadline)
                       if embedding_deadline is not None else self._embedding.embed(prepared, purpose="query"))
             return vector, None
 
         vector, identity_vectors = encode_queries(semantic_query, embedding_query)
-        embedded_at = time.monotonic()
+        phases.mark("queryEmbedMs")
         use_fallback = not identity_vectors if identities.active else vector is None
         fallback_cfg = recall_config.get("keywordFallback")
         if use_fallback and (
@@ -1565,9 +1674,10 @@ class Plur1busRuntime:
         ):
             if lexical_task is not None:
                 lexical_task.cancel()
+            phases.finish()
             return ""
         recall_tables = self._recall_tables()
-        temporal_range = parse_temporal_range(str(query or ""))
+        temporal_range = parse_temporal_range(str(query or ""), timezone_name=self.config.get("timezone"))
         base_legacy_where = f"{scope_where_clause(self.scope_binding)} AND status = 'active'"
         heuristic_legacy_where = base_legacy_where
         if temporal_range is not None:
@@ -1609,6 +1719,7 @@ class Plur1busRuntime:
                 include_epistemic = "epistemicStatus" in columns
                 decision = critical_recall_clause(columns)
                 eligible = f"{legacy_where} AND {decision}" if decision else legacy_where
+                eligible += exclude_wiki(columns)
                 where, expiry_where, scoped_where = predicate_set(
                     eligible, include_epistemic=include_epistemic,
                 )
@@ -1637,7 +1748,7 @@ class Plur1busRuntime:
 
         def lifecycle_allows(row: dict[str, Any]) -> bool:
             return (
-                row.get("status", "active") == "active"
+                not wiki_entry(row) and row.get("status", "active") == "active"
                 and is_entry_live(row, now_ms)
                 and is_entry_valid_at(row, parsed_valid_at)
                 and is_recallable_epistemic(row) and not is_withheld_from_recall(row)
@@ -1645,7 +1756,7 @@ class Plur1busRuntime:
             )
 
         def lifecycle_rows(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
-            return [row for row in candidates if lifecycle_allows(row)]
+            return newest_rows([row for row in candidates if lifecycle_allows(row)])
 
         def heuristic_rows(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
             if temporal_range is None:
@@ -1660,6 +1771,7 @@ class Plur1busRuntime:
                 )
             ]
 
+        phases.mark("setupMs")
         shared_rows: list[dict[str, Any]] = []
         if use_fallback:
             keywords = fallback_keywords(semantic_query)
@@ -1710,11 +1822,14 @@ class Plur1busRuntime:
                             else search_namespaces(vector, base_legacy_where, candidate_limit,
                                                    routed_vectors=identity_vectors))
             rows = lifecycle_rows(private_rows + shared_rows)
+        phases.mark("fallbackMs" if use_fallback else "annMs")
         lexical_shares = self._shared_pools.recall_lexical_rows(
             semantic_query, min(3, adaptive_limit), valid_at=parsed_valid_at, now_ms=now_ms,
             include_compatible=vector is None,
         )
         lexical_shares = lifecycle_rows(heuristic_rows(lexical_shares) if using_heuristic else lexical_shares)
+        phases.mark("lexicalMs")
+
         def optional_media_block():
             if not automatic or use_fallback or self._media_executor is None:
                 return ""
@@ -1724,10 +1839,12 @@ class Plur1busRuntime:
         if not rows and not recall_tables and not lexical_shares:
             # A private media library can exist before the first text memory.
             media_block = optional_media_block()
-            return apply_global_inject_budget(
+            output = apply_global_inject_budget(
                 blocks=[{"name": "media", "text": media_block, "droppable": True}],
                 max_chars=recall_config.get("globalInjectMaxChars", 17_000),
             ) if media_block else ""
+            phases.finish()
+            return output
         quality_rows = ([row for row in rows if row.get("_embeddingIdentity") == identities.primary]
                         if identities.active else rows)
         poor_first_pass = not rows or (bool(quality_rows) and all(
@@ -1740,6 +1857,7 @@ class Plur1busRuntime:
             isinstance(refinement, dict) and refinement.get("enabled") is False
         )
         if poor_first_pass and self.experience.enabled("queryRefinement", refinement_enabled, promote=False) and not use_fallback:
+            phases.mark(None)
             refined_query = (shorten_automatic_query(refine_query(
                 semantic_query if identities.active else embedding_query)) if automatic
                              else self._refine_query(semantic_query, refinement))
@@ -1755,6 +1873,7 @@ class Plur1busRuntime:
                     if using_heuristic:
                         refined_rows = heuristic_rows(refined_rows)
                     rows.extend(lifecycle_rows(refined_rows))
+            phases.mark("refineMs")
         if identities.active and not use_fallback:
             from .recall_identities import fuse_recall_identities
             rows = fuse_recall_identities(rows, k=recall_config.get("rrfK", 60),
@@ -1763,6 +1882,7 @@ class Plur1busRuntime:
         rerank_limit = rerank_config.get("candidates", candidate_limit) if isinstance(rerank_config, dict) else candidate_limit
         bounded_reranker = (isinstance(rerank_config, dict) and rerank_config.get("provider", "disabled") != "disabled"
                             and type(rerank_limit) is int and rerank_limit > 0)
+        phases.mark("mergeMs")
         lexical_applied = False
         if lexical_task is not None and use_fallback:
             lexical_task.cancel()
@@ -1806,6 +1926,8 @@ class Plur1busRuntime:
                 LOGGER.debug("lexical arm timed out")
             except Exception as error:
                 LOGGER.debug("lexical arm unavailable (%s)", type(error).__name__)
+        if lexical_task is not None:
+            phases.mark("lexicalMs")
         rerank_allowed = self.experience.enabled("reranker")
         if automatic and not use_fallback and bounded_reranker and rerank_allowed:
             def search_scope(namespace, session, count):
@@ -1825,17 +1947,27 @@ class Plur1busRuntime:
                     rows = reserve_scope_slots(rows, scope_candidates)
                 else:
                     rows.extend(scope_candidates)
+            phases.mark("scopeMs")
         if not use_fallback and rerank_allowed:
-            if bounded_reranker and not lexical_applied:
+            if identities.active:
+                from .recall_identities import rerank_fused
+                if isinstance(rerank_config, Mapping) and rerank_config.get("provider", "disabled") != "disabled":
+                    cap = max(adaptive_limit, min(rerank_limit, 100)) if bounded_reranker else None
+                    rows = rerank_fused(semantic_query, rows, self._reranker.rerank,
+                                        self._recall_embedding_executor.submit, recall_deadline or multi_deadline,
+                                        rerank_config, limit=cap)
+            elif bounded_reranker and not lexical_applied:
                 rows = self._reranker.rerank(semantic_query, rows, candidate_limit=min(rerank_limit, 100),
                                              minimum=adaptive_limit)
             else:
                 rows = self._reranker.rerank(semantic_query, rows)
+            phases.mark("rerankMs")
         if automatic:
             rows = apply_stale_assistant_weighting(rows, now_ms, recall_config.get("qualityWeighting"))
         # Uncertified and incompatible shared vectors never enter semantic
         # scoring, RRF, or a configured reranker's request.
         rows.extend(lexical_shares)
+        phases.mark("mergeMs")
         hydrated: list[dict[str, Any]] = []
         turns_by_namespace: dict[str, set[str]] = {}
         guarded_turns: set[tuple[str, str]] = set()
@@ -1864,6 +1996,10 @@ class Plur1busRuntime:
                 (namespace, row.get("sourceTurnId")) not in guarded_turns or self._lexical_scope_allows(row)
             ))
         rows = prefer_whole_rows(rows, hydrated)
+        phases.mark("smallToBigMs")
+        # The prompt may fold several sentences under the first card's ID.
+        # Verify delayed usage against that card as read, before display folding.
+        usage_sources = {(row.get("_namespace"), row.get("id")): row for row in rows}
         if automatic and recall_config.get("mergeTurnParts") is not False:
             rows = merge_turn_parts(rows)
         # Widen only from scored primary results. Shared lexical results and
@@ -1896,8 +2032,10 @@ class Plur1busRuntime:
             deduplicated.append(row)
             if len(deduplicated) >= adaptive_limit:
                 break
-        session_options = {"session_id": session_id, "reactivation_query": semantic_query} if session_id else {}
+        session_options = {"session_id": session_id, "reactivation_query": semantic_query,
+                           "defer_reactivation": True} if session_id else {}
         booster_table = next((table for name, table in recall_tables if name == self._writer_route.name), None)
+        phases.mark("mergeMs")
         boosted = (
             self._boost_recall_with_deadline(
                 deduplicated, booster_table, adaptive_limit + 3, session_options,
@@ -1905,26 +2043,29 @@ class Plur1busRuntime:
             if booster_table is not None and not use_fallback
             else []
         )
+        if booster_table is not None and not use_fallback:
+            phases.mark("graphMs")
         # SQL and shared-pool recall already authorized the primary rows.
         # A scope-specific additive booster must never replace/drop them,
         # including legacy private rows and separately authorized pool rows.
-        rows = list(deduplicated)
-        primary_ids = {str(row.get("id") or "") for row in rows}
-        rows.extend(row for row in boosted if str(row.get("id") or "") not in primary_ids)
-        # Boosters are additive read paths, so enforce the lifecycle gates
-        # again after they contribute rows.
-        rows = [
-            row for row in rows
-            if (is_entry_live(row, now_ms) and is_entry_valid_at(row, parsed_valid_at)
-                and is_recallable_epistemic(row) and not is_withheld_from_recall(row) and (is_echo is None or not is_echo(row)))
-        ]
-        rows = rows[:adaptive_limit]
-        ranked_at = time.monotonic()
+        def eligible_for_prompt(row):
+            return (not wiki_entry(row) and is_entry_live(row, now_ms) and is_entry_valid_at(row, parsed_valid_at)
+                    and is_recallable_epistemic(row) and not is_withheld_from_recall(row)
+                    and (is_echo is None or not is_echo(row)))
+
+        rows = [row for row in deduplicated if eligible_for_prompt(row)]
+        primary_ids = {(row.get("_namespace"), row.get("id")) for row in rows}
+        additions = additional_recall_rows(
+            rows, (row for row in boosted if eligible_for_prompt(row)), group_cap=group_cap,
+            namespace=self._writer_route.name,
+        )
+        rows.extend(additions[:max(0, adaptive_limit - len(rows))])
+        phases.mark("mergeMs")
         decision = getattr(getattr(self, "_domain", None), "decision", None)
         if rows and decision is not None:
             rows = decision.filter_recall(semantic_query, rows, automatic=automatic, deadline=recall_deadline,
                                           fallback=use_fallback, experience=self.experience)
-        filtered_at = time.monotonic()
+        phases.mark("filterMs")
         if automatic and not use_fallback:
             def read_neighbor_windows(namespace, session, windows, size):
                 origin = session.replace("'", "''")
@@ -1943,9 +2084,9 @@ class Plur1busRuntime:
                 rows, targeted_recall_arm(self.config, "neighborExpansion"), self._lexical_executor, read_neighbor_windows,
                 lambda row: lifecycle_allows(row) and self._lexical_scope_allows(row), recall_deadline,
             ))
-        has_capture_time = any(normalize_timestamp(row.get("createdAt")) for row in rows if row.get("content"))
+            phases.mark("neighborMs")
         rendered = []
-        has_volatile_state = False
+        volatile_from = None
         for position, row in enumerate(rows):
             if not row.get("content"):
                 continue
@@ -1956,8 +2097,10 @@ class Plur1busRuntime:
             )
             preview = excerpt + " [excerpt]" if excerpt else recall_text(row, position, full_text)
             text, annotated = annotate_volatile_state(preview, row, now_ms,
-                                                     recall_config.get("volatileStateAnnotation"))
-            has_volatile_state |= annotated
+                                                     recall_config.get("volatileStateAnnotation"),
+                                                     self.config.get("timezone"))
+            if annotated and volatile_from is None:
+                volatile_from = len(rendered)
             reference = ""
             if (session_id and row.get("sessionId") == session_id and row.get("_namespace") == self._writer_route.name
                     and self._lexical_scope_allows(row)):
@@ -1968,7 +2111,7 @@ class Plur1busRuntime:
             context_note = "[adjacent source turn]" if row.get("_neighborExpansion") else ""
             warning = '[action="review_required"] ' if not can_use_for_automation(row) else ""
             item = " ".join(part for part in (
-                f"- {warning}{escape(text)}", validity_label(row), created_at_label(row), reference, context_note,
+                f"- {warning}{escape(text)}", validity_label(row), created_at_label(row, self.config.get("timezone")), reference, context_note,
             ) if part)
             rendered.append((row, item))
         memory_items = [item for _, item in rendered]
@@ -1976,14 +2119,35 @@ class Plur1busRuntime:
             chronological_display_order([row for row, _ in rendered])
             if automatic and recall_config.get("chronologicalGrouping", True) is True else None
         )
-        recalled = trim_memory_items(memory_items, expanded_chars or recall_config.get("memoriesMaxChars", 12_000), display_order)
-        overlay = self._domain.recall_overlay(semantic_query, rows, acl_bindings=self.scope_binding.as_dict())
-        contradiction = self._domain.contradiction_context(rows, acl_bindings=self.scope_binding.as_dict())
+        receipt = {}
+        recalled = trim_memory_items(memory_items, expanded_chars or recall_config.get("memoriesMaxChars", 12_000),
+                                     display_order, receipt=receipt)
+        # Derive every card reference from the admitted rank prefix. The
+        # global pass drops these dependent blocks before shortening that prefix.
+        admitted = [row for row, _ in rendered[:receipt["count"]]]
+        has_volatile_state = volatile_from is not None and volatile_from < len(admitted)
+        has_capture_time = any(normalize_timestamp(row.get("createdAt")) for row in admitted)
+        # Both private prompt consumers can share one lazy, per-recall read.
+        # No mood is loaded when their respective scope or feature gates fail.
+        mood = None
+
+        def recall_mood():
+            nonlocal mood
+            if mood is None:
+                phases.mark("finishMs")
+                mood = self._domain.mood_state()
+                phases.mark("emotionMs")
+            return mood
+
+        overlay = self._domain.recall_overlay(
+            semantic_query, admitted, acl_bindings=self.scope_binding.as_dict(), recall_mood=recall_mood,
+        ) if admitted else ""
+        contradiction = self._domain.contradiction_context(admitted, acl_bindings=self.scope_binding.as_dict()) if admitted else ""
         overlay = "\n\n".join(block for block in (contradiction, overlay) if block)
-        explanation = self._domain.explain_recall(rows, acl_bindings=self.scope_binding.as_dict()) if explain else ""
+        explanation = self._domain.explain_recall(admitted, acl_bindings=self.scope_binding.as_dict()) if explain and admitted else ""
         cognitive_blocks = "\n\n".join(self._domain.cognitive_prompt_blocks(
             verified_owner_dm=getattr(self, "_verified_owner_dm", False) is True,
-            acl_bindings=self.scope_binding.as_dict(), scope_key=self.scope_key,
+            acl_bindings=self.scope_binding.as_dict(), scope_key=self.scope_key, recall_mood=recall_mood,
         ))
         compression = (
             "<memory-input-compression>"
@@ -2008,7 +2172,8 @@ class Plur1busRuntime:
             blocks=[
                 {"name": "relative-time", "text": relative_time_note() if recalled and has_capture_time else "", "droppable": True},
                 {"name": "chronological-scope", "text": CHRONOLOGICAL_SCOPE_NOTE
-                 if recalled and display_order is not None and display_order != list(range(len(rendered))) else "", "droppable": True},
+                 if recalled and display_order is not None and [i for i in display_order if i < len(admitted)] != list(range(len(admitted)))
+                 else "", "droppable": True},
                 {"name": "volatile-state", "text": VOLATILE_STATE_NOTE if recalled and has_volatile_state else "", "droppable": True},
                 {"name": "retrieval", "text": (
                     '<memory-retrieval retrieval="keyword-recent-fallback">'
@@ -2024,22 +2189,21 @@ class Plur1busRuntime:
                 {"name": "compression", "text": compression, "droppable": False},
                 {"name": "media", "text": optional_media_block(), "droppable": True},
             ],
-            max_chars=max_chars,
+            max_chars=max_chars, receipt=receipt,
         )
-        # Credit only primary rows whose complete rendered line survived the
-        # global budget. A full worker queue never delays or breaks recall.
-        eligible = [row for row, item in rendered if str(row.get("id") or "") in primary_ids and item in output]
+        # Both budgets retain a prefix by rank before chronological display.
+        # Text matching could credit an omitted row appearing inside a longer one.
+        visible = [row for row, _ in rendered[:receipt["count"]]]
+        signal = next((row["_reactivationReceipt"] for row in visible if row.get("_reactivationReceipt")), None)
         metadata_path = getattr(self._domain, "_metadata_path", None)
-        if (eligible and not use_fallback and isinstance(metadata_path, Path)
-                and (metadata_path / "metadata.lance").is_dir()):
-            try:
-                self._executor.submit(self._reinforce_recall, eligible)
-            except Exception as error:
-                LOGGER.debug("usage reinforcement not queued: %s", type(error).__name__)
-        LOGGER.info("recall phases embedMs=%.1f retrievalMs=%.1f filterMs=%.1f renderMs=%.1f",
-                    (embedded_at - started_at) * 1000, (ranked_at - embedded_at) * 1000,
-                    (filtered_at - ranked_at) * 1000, (time.monotonic() - filtered_at) * 1000)
-        return output
+        eligible = []
+        if not use_fallback and isinstance(metadata_path, Path) and (metadata_path / "metadata.lance").is_dir():
+            for row in visible:
+                identity = row.get("_namespace"), row.get("id")
+                if identity in primary_ids and identity[0] == self._writer_route.name and identity in usage_sources:
+                    eligible.append({k: v for k, v in usage_sources[identity].items() if k != "vector"})
+        phases.finish()
+        return PreparedRecall(output, self, eligible, signal) if eligible or signal else output
 
     def _lexical_recall_groups(self, text, top_k, valid_at, deadline):
         """Read only configured identities with pre-limit ACL and lifecycle gates."""
@@ -2059,7 +2223,7 @@ class Plur1busRuntime:
                 if time.monotonic() >= deadline:
                     return groups
                 columns = self._schema_names(table)
-                where = self._scope_where(" AND status = 'active'")
+                where = self._scope_where(" AND status = 'active'") + exclude_wiki(columns)
                 decision = critical_recall_clause(columns)
                 if decision:
                     where += f" AND {decision}"
@@ -2072,7 +2236,7 @@ class Plur1busRuntime:
                 candidates = lexical_arm.search_lexical_index(table, text, where, min(100, top_k * 2))
                 groups.append([
                     {**row, "_namespace": route.name, "_embeddingIdentity": route.embedding_fingerprint}
-                    for row in candidates if not is_withheld_from_recall(row) and self._lexical_scope_allows(row)
+                    for row in newest_rows(candidates, self._lexical_scope_allows) if not is_withheld_from_recall(row) and self._lexical_scope_allows(row)
                 ][:top_k])
             except Exception as error:
                 LOGGER.debug("lexical arm table unavailable (%s)", type(error).__name__)
@@ -2090,7 +2254,7 @@ class Plur1busRuntime:
 
     def _lexical_scope_allows(self, row):
         """Check projected ownership and any explicit visibility after the SQL gate."""
-        if not row.get("id") or not lexical_arm.lexical_visibility_allows(row):
+        if wiki_entry(row) or not row.get("id") or not lexical_arm.lexical_visibility_allows(row):
             return False
         scope = self.scope_binding.as_dict()
         legacy = (self.scope_binding.scope_type == "agent-private"
@@ -2135,14 +2299,18 @@ class Plur1busRuntime:
 
         origin = session_id.replace("'", "''")
         where = f"{where} AND status = 'active' AND sessionId = '{origin}'"
+        where += exclude_wiki(self._schema_names(table))
         decision = critical_recall_clause(self._schema_names(table))
         if decision:
             where += f" AND {decision}"
-        rows = table.search().where(f"id = '{card_id}' AND {where}").limit(2).to_list()
-        if len(rows) != 1:
+        rows = table.search().where(f"id = '{card_id}' AND {where}").limit(65).to_list()
+        if len(rows) > 64:
             return None
-        row = rows[0]
-        if not eligible(row):
+        current = newest_rows([row for row in rows if eligible(row)])
+        if len(current) != 1:
+            return None
+        row = current[0]
+        if row.get("id") != card_id:
             return None
         if mode == "neighbors":
             stamp = normalize_timestamp(row.get("createdAt"))
@@ -2162,7 +2330,7 @@ class Plur1busRuntime:
                 return {"id": card_id, "neighbors": [], "note": "The bounded conversation window could not identify the nearest records."}
             anchor = (stamp, card_id)
             visible = []
-            for other in window:
+            for other in newest_rows(window, eligible):
                 if not eligible(other) or other.get("chunkGroupId"):
                     continue
                 try:
@@ -2197,7 +2365,7 @@ class Plur1busRuntime:
                 columns = sorted(Plur1busRuntime._schema_names(table) - {"vector"})
                 if columns:
                     search = search.select(columns)
-            return search.limit(limit).to_list()
+            return search_unique_page(lambda size: search.limit(size).to_list(), limit)
         except Exception as error:
             if ("epistemic" not in retried_columns and epistemic_fallback is not None
                     and is_missing_epistemic_status_column_error(error)):
@@ -2264,11 +2432,13 @@ class Plur1busRuntime:
 
     def remember_async(self, text: str, session_id: str, source_role: str = "user", *,
                        importance: float | None = None, valid_from: Any = None,
-                       valid_until: Any = None, expires_at: Any = None, ttl: Any = None) -> None:
+                       valid_until: Any = None, expires_at: Any = None, ttl: Any = None,
+                       evidence: dict[str, str] | None = None) -> None:
         future = self._executor.submit(
             self._remember, text, session_id, source_role,
             importance=importance, valid_from=valid_from, valid_until=valid_until,
             expires_at=expires_at, ttl=ttl,
+            **({"evidence": dict(evidence)} if evidence else {}),
         )
         self._track_future(future)
 
@@ -2297,24 +2467,32 @@ class Plur1busRuntime:
             }, sort_keys=True) + "\n")
 
     @serialized_memory_write
-    def forget(self, memory_id: str) -> bool:
+    def forget(self, memory_id: str, *, _wiki_source: dict | None = None) -> bool:
         """Kanonischer Tombstone-Vorgang: archivieren, soft-delete, Tombstone persistieren.
 
         Setzt `status="deleted"` (statt physisch zu löschen), schreibt einen
         dauerhaften Tombstone in die append-only Registry und einen Audit-Eintrag.
         """
         card_id = safe_memory_id(memory_id)
+        from .generation import current_memory_writer
+        if not current_memory_writer(self):
+            return False
         table, _ = self._table(create=False)
         if table is None:
             return False
         mutation_scope = scope_where_clause(self.scope_binding, include_legacy_private=False)
         rows = table.search().where(
             f"id = '{card_id}' AND {mutation_scope}"
-        ).limit(1).to_list()
-        if not rows:
+        ).limit(2).to_list()
+        if len(rows) != 1:
             return False
-        card = rows[0]
-        if not self._card_matches_scope(card):
+        card = dict(rows[0])
+        # An ordinary memory operation has no authority over a Wiki entry.
+        # Conversely, the Wiki confirmation binds the complete reviewed row.
+        if wiki_entry(card) != (_wiki_source is not None) or _wiki_source is not None and card != _wiki_source:
+            return False
+        if (card.get("id") != card_id or card.get("status") not in ("active", "deleted")
+                or not self._card_matches_scope(card) or not consistent_owner(card, self.scope_binding.as_dict())):
             return False
         from .tombstone import (
             append_tombstone_to_registry,
@@ -2366,6 +2544,8 @@ class Plur1busRuntime:
                 "memoryId": card_id,
                 "canonicalOriginId": str(card.get("canonicalOriginId") or card_id),
                 "tombstoneId": backfill["tombstone"]["tombstoneId"],
+                "deletedAt": backfill["tombstone"].get("deletedAt"),
+                "refs": backfill["tombstone"].get("refs", {}),
                 "archivePath": str(archive_ref),
                 "contentFingerprint": backfill["tombstone"]["contentFingerprint"],
                 "scopeKey": self.scope_key,
@@ -2396,14 +2576,18 @@ class Plur1busRuntime:
             scope_key=self.scope_key,
             acl_bindings=self.scope_binding.as_dict(),
         )
+        route = getattr(self, "_writer_route", None)
+        if route is not None:
+            tombstone["refs"]["route"] = route.path.resolve().relative_to(self.data_dir.resolve()).as_posix()
         try:
             append_tombstone_to_registry(self.data_dir, self.agent_id, {**tombstone, "status": "attempted"})
         except OSError:
             return False
         final_rows = table.search().where(
-            f"id = '{card_id}' AND {mutation_scope} AND status = 'active'"
-        ).limit(1).to_list()
-        if not final_rows or not self._card_matches_scope(final_rows[0]):
+            f"id = '{card_id}' AND {mutation_scope}"
+        ).limit(2).to_list()
+        if (not current_memory_writer(self) or len(final_rows) != 1 or final_rows[0] != card
+                or not self._card_matches_scope(final_rows[0])):
             append_tombstone_to_registry(self.data_dir, self.agent_id, {**tombstone, "status": "failed"})
             return False
         try:
@@ -2412,21 +2596,18 @@ class Plur1busRuntime:
                 values={"status": "deleted"},
             )
         except Exception:
-            append_tombstone_to_registry(self.data_dir, self.agent_id, {**tombstone, "status": "failed"})
+            # A provider can report failure after committing the write.
+            # Preserve unresolved intent for repair until a read proves no change.
+            checked = table.search().where(f"id = '{card_id}' AND {mutation_scope}").limit(2).to_list()
+            if checked == [card]:
+                append_tombstone_to_registry(self.data_dir, self.agent_id, {**tombstone, "status": "failed"})
             raise
         settled_rows = table.search().where(
             f"id = '{card_id}' AND {mutation_scope}"
         ).limit(2).to_list()
-        if (
-            len(settled_rows) != 1
-            or not self._card_matches_scope(settled_rows[0])
-            or str(settled_rows[0].get("status") or "") != "deleted"
-        ):
-            append_tombstone_to_registry(
-                self.data_dir,
-                self.agent_id,
-                {**tombstone, "status": "failed"},
-            )
+        if settled_rows != [{**card, "status": "deleted"}]:
+            if settled_rows == [card]:
+                append_tombstone_to_registry(self.data_dir, self.agent_id, {**tombstone, "status": "failed"})
             return False
         append_tombstone_to_registry(
             self.data_dir,
@@ -2445,6 +2626,8 @@ class Plur1busRuntime:
             "memoryId": card_id,
             "canonicalOriginId": str(card.get("canonicalOriginId") or card_id),
             "tombstoneId": tombstone["tombstoneId"],
+            "deletedAt": tombstone["deletedAt"],
+            "refs": tombstone["refs"],
             "archivePath": str(archive_ref),
             "contentFingerprint": tombstone["contentFingerprint"],
             "scopeKey": self.scope_key,
@@ -2498,16 +2681,21 @@ class Plur1busRuntime:
     def _correct_locked(self, memory_id: str, replacement: str, session_id: str) -> bool:
         """Keep revalidation and retirement in the same cooperating-writer lock."""
         card_id = safe_memory_id(memory_id)
+        from .generation import current_memory_writer
+        if not current_memory_writer(self):
+            return False
         table, _ = self._table(create=False)
         if table is None:
             return False
         rows = table.search().where(
             f"id = '{card_id}' AND {scope_where_clause(self.scope_binding, include_legacy_private=False)}"
-        ).limit(1).to_list()
+        ).limit(2).to_list()
         # Same lifecycle guard as OpenClaw correctCard(): a confirmation may
         # outlive /forget, so never turn an already deleted row into a new
         # active replacement.
-        if not rows or str(rows[0].get("status") or "") == "deleted" or not self._card_matches_scope(rows[0]):
+        if (len(rows) != 1 or not memory_card(rows[0]) or not within_edit_lifetime(rows[0])
+                or rows[0].get("id") != card_id or rows[0].get("status") != "active"
+                or not self._card_matches_scope(rows[0]) or not consistent_owner(rows[0], self.scope_binding.as_dict())):
             return False
         # Admit and finish the replacement before archiving the source.  A
         # bounded queue must never turn a successful /forget into a missing
@@ -2521,15 +2709,17 @@ class Plur1busRuntime:
             chunk_group_id=str(rows[0].get("chunkGroupId") or ""),
             source_turn_id=str(rows[0].get("sourceTurnId") or ""),
         )
-        if not replacement_id:
+        if not replacement_id or replacement_id == card_id:
             return False
         # A callback can outlive the confirmation.  Read the exact source
         # again immediately before delete; never archive a changed/deleted
         # card merely because its ID is the same.
-        current_rows = table.search().where(
+        current, _ = self._table(create=False)
+        current_rows = current.search().where(
             f"id = '{card_id}' AND {scope_where_clause(self.scope_binding, include_legacy_private=False)}"
-        ).limit(1).to_list()
-        if not current_rows or not self._same_correction_source(source, current_rows[0]):
+        ).limit(2).to_list() if current is not None else []
+        if (current_rows != [source] or not within_edit_lifetime(source)
+                or not self._same_correction_source(source, current_rows[0])):
             self._abandon_correction_replacement(str(replacement_id), "source_revalidation_failed")
             return False
         if self.forget(memory_id):
@@ -2539,13 +2729,18 @@ class Plur1busRuntime:
 
     def _abandon_correction_replacement(self, replacement_id: str, reason: str) -> None:
         """Archive a replacement when its source cannot safely be retired."""
+        replacement_id = safe_memory_id(replacement_id)
+        from .generation import current_memory_writer
+        if not current_memory_writer(self):
+            raise RuntimeError("writer changed during correction")
         table, _ = self._table(create=False)
         if table is None:
             raise RuntimeError("cannot archive orphaned correction without memory table")
         rows = table.search().where(
             f"id = '{replacement_id}' AND {scope_where_clause(self.scope_binding, include_legacy_private=False)}"
-        ).limit(1).to_list()
-        if not rows or not self._card_matches_scope(rows[0]):
+        ).limit(2).to_list()
+        if (len(rows) != 1 or rows[0].get("id") != replacement_id or rows[0].get("status") != "active"
+                or not self._card_matches_scope(rows[0]) or not consistent_owner(rows[0], self.scope_binding.as_dict())):
             raise RuntimeError("cannot locate orphaned correction replacement")
         from .tombstone import archive_card_atomically, archive_path_for
 
@@ -2553,6 +2748,11 @@ class Plur1busRuntime:
             self.data_dir, self.agent_id, self.scope_key, replacement_id,
         )
         archive_card_atomically(archive_ref, rows[0])
+        checked = table.search().where(
+            f"id = '{replacement_id}' AND {scope_where_clause(self.scope_binding, include_legacy_private=False)}"
+        ).limit(2).to_list()
+        if checked != rows or not current_memory_writer(self):
+            raise RuntimeError("correction replacement changed before archive")
         table.update(
             where=(f"id = '{replacement_id}' AND "
                    f"{scope_where_clause(self.scope_binding, include_legacy_private=False)} "
@@ -2561,8 +2761,8 @@ class Plur1busRuntime:
         )
         settled = table.search().where(
             f"id = '{replacement_id}' AND {scope_where_clause(self.scope_binding, include_legacy_private=False)}"
-        ).limit(1).to_list()
-        if not settled or str(settled[0].get("status") or "") != "archived":
+        ).limit(2).to_list()
+        if settled != [{**rows[0], "status": "archived"}]:
             raise RuntimeError("orphaned correction replacement archive did not settle")
         self._domain.audit_mutation({
             "event": "memory.correction_abandoned",
@@ -2600,23 +2800,35 @@ class Plur1busRuntime:
         table, _ = self._table(create=False)
         if table is None:
             return None
-        rows = table.search(vector).where(
-            f"{scope_where_clause(self.scope_binding)} AND status = 'active'"
-        ).limit(5).to_list()
+        columns = self._schema_names(table)
+        where = f"{scope_where_clause(self.scope_binding)} AND status = 'active'" + memory_clause(columns)
+        if "expiresAt" in columns:
+            now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+            where += f" AND (expiresAt IS NULL OR expiresAt = 0 OR expiresAt > {now_ms})"
+        rows = table.search(vector).where(where).limit(5).to_list()
+        rows = [row for row in rows if memory_card(row) and within_edit_lifetime(row) and self._card_matches_scope(row)
+                and consistent_owner(row, self.scope_binding.as_dict()) and is_recallable_epistemic(row)]
         if not rows:
             return None
         if self.experience.enabled("reranker"):
             rows = self._reranker.rerank(str(prepared["text"]), rows)
         best = rows[0]
         distance = best.get("_distance")
-        if distance is not None and float(distance) > 0.4:
+        if distance is None or not 0 <= float(distance) <= 0.4:
+            return None
+        # Reranking cannot by itself authorize a destructive operation on two
+        # equally plausible records. Ask for a UUID when the candidates overlap.
+        if any(other.get("_distance") is None or not float(other["_distance"]) > float(distance) + 0.05
+               for other in rows[1:]):
             return None
         return safe_memory_id(str(best.get("id") or ""))
 
     def _eligible_merge_source(self, row: dict[str, Any]) -> bool:
         """Revalidate ownership, lifetime and unresolved reviews even after materialization."""
+        from .critical_review import is_suppressed_type
         binding = self.scope_binding.as_dict()
         if (not can_use_for_automation(row) or not consistent_owner(row, binding)
+                or is_suppressed_type(row.get("type"), (self.config.get("criticalPush") or {}).get("hideTypes"))
                 or not is_entry_live(row, time.time_ns() // 1_000_000)):
             return False
         selector = self._domain._scope_selector(acl_bindings=binding)
@@ -2625,8 +2837,7 @@ class Plur1busRuntime:
     def create_merge_proposal(self, incoming_text: str, session_id: str, *, valid_from: Any = None,
                               valid_until: Any = None) -> dict[str, Any] | None:
         """Create (never apply) a scope-bound merge proposal."""
-        from .durable_merge import candidate_clause, proposal_revision
-        from .store_session import same_store_session
+        from .durable_merge import candidate_clause, checked_candidate, proposal_revision
 
         if not self.experience.enabled("merging", parity_feature_enabled(self.config, "merging"), promote=False):
             return None
@@ -2639,19 +2850,27 @@ class Plur1busRuntime:
         if table is None:
             return None
         start, end = normalize_validity_window(valid_from, valid_until)
-        incoming = {"content": text, "sessionId": session_id, "validFrom": start, "validUntil": end}
+        # The authenticated control command is a user turn. Tool writes use
+        # their distinct untrusted role and never reach this entry point.
+        incoming = {"content": text, "sessionId": session_id, "validFrom": start, "validUntil": end,
+                    "expiresAt": 0, "type": "observation", "sourceRole": "user",
+                    "epistemicStatus": decide_epistemic_status_for_capture(
+                        text=text, source_message_role="user", cutoff_failed=not self._epistemic_cutoff["ok"])}
         where = candidate_clause(self, table, incoming)
         if not where:
             return None
         vector = self._embedding.embed(prepare_embedding_text(text, self._embedding_text_mode)[0])
-        rows = table.search(vector).where(where).limit(1).to_list()
-        if (not rows or not same_store_session(self, incoming, rows[0])
-                or not self._eligible_merge_source(rows[0])):
+        for row in table.search(vector).where(where).limit(5).to_list():
+            checked = checked_candidate(self, table, row, incoming)
+            if checked:
+                candidate, sensitivity = checked
+                break
+        else:
             return None
-        candidate = {key: value for key, value in rows[0].items() if key != "vector"}
         # Native adapter has no merge LLM authority here: only propose the
         # lossless concatenation, leaving explicit apply to controls.
-        proposal = build_proposal(self.agent_id, candidate, incoming, f"{candidate.get('content', '')}\n{text}")
+        proposal = build_proposal(self.agent_id, candidate, incoming, f"{candidate['content']}\n{text}",
+                                  sensitivity=sensitivity)
         if proposal is None:
             return None
         proposal["scopeKey"] = self.scope_key
@@ -2828,12 +3047,17 @@ class Plur1busRuntime:
                   chunk_group_id: str = "", source_turn_id: str = "",
                   force_untrusted: bool = False, ttl_reference: str | None = None,
                   merge_sensitivity: str | None = None, prepared_merge_vector: list[float] | None = None,
+                  evidence: dict[str, str] | None = None,
                   critical_group_context: list[dict[str, Any]] | None = None) -> str | None:
+        from .merge_policy import EVIDENCE_COLUMNS, tool_evidence
         if record_id is not None:
             record_id = safe_memory_id(record_id)
-        content = content.strip()
-        if not content:
+        if not content.strip():
             return None
+        if evidence:
+            if source_role != "tool" or record_id or merged_from or set(evidence) - set(EVIDENCE_COLUMNS):
+                raise ValidationError("only plain tool writes may attach evidence")
+            evidence = tool_evidence(*(evidence.get(key, "") for key in EVIDENCE_COLUMNS))
         # Tombstone-Block VOR Embedding und LanceDB-Insert: eine gleichlautende,
         # zuvor gelöschte Erinnerung im selben Agent-/Scope-Kontext darf nicht
         # still reaktiviert werden.
@@ -2941,22 +3165,27 @@ class Plur1busRuntime:
         }
         if self._embedding_text_mode != RAW:
             record["embeddingTextMode"] = embedding_mode
+        if evidence:
+            record.update(evidence)
         classifier = getattr(self._domain, "capture_review_type", None)
         if callable(classifier):
             category = classifier(record, importance=importance, critical_group_context=critical_group_context)
             if isinstance(category, str) and category:
                 record["type"] = category
-        if (source_role == "tool" and record_id is None and not merged_from and importance is None
-                and not chunk_group_id and can_use_for_automation(record)):
-            from .store_session import duplicate_tool_card
-            existing_id = duplicate_tool_card(self, record)
+        # Stable turn IDs belong to the capture journal, including identical
+        # messages in separate turns. Only compare unbound, plain writes here.
+        plain = (record_id is None and merged_from is None and importance is None and not chunk_group_id
+                 and not source_turn_id and can_use_for_automation(record))
+        if plain and source_role in ("tool", "user", "assistant"):
+            from .store_session import duplicate_store_card
+            existing_id = duplicate_store_card(self, record)
             if existing_id:
                 return existing_id
-        if (record_id is None and merged_from is None and importance is None and not chunk_group_id
-                and can_use_for_automation(record) and self.experience.enabled("merging")):
+        if plain and source_role == "user" and self.experience.enabled("merging"):
             from .automatic_merge import try_store_merge
             replacement = try_store_merge(self, {
                 "type": record["type"], "content": content, "sessionId": session_id, "sourceRole": source_role,
+                "epistemicStatus": record["epistemicStatus"],
                 "validFrom": valid_from_ms, "validUntil": valid_until_ms, "expiresAt": expiry_ms,
             }, vector)
             if replacement is not None:
@@ -2965,10 +3194,23 @@ class Plur1busRuntime:
         if table is not None and not inserted:
             self._ensure_capture_columns(table)
             names = self._schema_names(table)
+            # Extend only stores that receive annotations. Empty defaults carry
+            # no assertion about the origin of an existing card.
+            if evidence:
+                missing = {name: "''" for name in EVIDENCE_COLUMNS if name not in names}
+                if missing:
+                    table.add_columns(missing)
+                    names.update(missing)
+            for name in (*EVIDENCE_COLUMNS, "sourceMessageRole", "sourceMessageId", "speakerId",
+                         "groupSpeakerId", "groupSpeakerKey", "speakerKey"):
+                if name in names:
+                    record.setdefault(name, "")
             if "confirmed" in names:
                 field = getattr(table.schema, "field", None)
                 kind = str(field("confirmed").type) if callable(field) else ""
                 record["confirmed"] = False if kind == "bool" else "0" if kind in ("string", "large_string") else 0
+            if "memoryKind" in names:
+                record["memoryKind"] = "wiki" if source_role == "wiki" else "memory"
             if "embeddingTextMode" in names:
                 record.setdefault("embeddingTextMode", RAW)
             elif "embeddingTextMode" in record:
@@ -2998,6 +3240,7 @@ class Plur1busRuntime:
                     self._card_matches_scope(candidate)
                     and candidate.get("sessionId") == session_id
                     and str(candidate.get("content") or "") == content
+                    and all(candidate.get(k) == v for k, v in (evidence or {}).items())
                     and normalize_validity_window(candidate.get("validFrom"), candidate.get("validUntil"))
                     == (valid_from_ms, valid_until_ms)
                     and normalize_timestamp(candidate.get("expiresAt")) == expiry_ms
@@ -3007,10 +3250,13 @@ class Plur1busRuntime:
 
     def list_merge_proposals(self) -> list[dict[str, Any]]:
         """List only valid proposals belonging to the current exact scope."""
-        from .durable_merge import proposal_matches_session, proposal_revision
+        from .durable_merge import checked_candidate, proposal_matches_session, proposal_revision
         directory = resolve_inside(str(self.data_dir), "state", "merge-proposals")
         result = []
         if not directory.is_dir():
+            return result
+        table, _ = self._table(create=False)
+        if table is None:
             return result
         for path in sorted(directory.glob("*.json"))[:500]:
             if path.is_symlink() or path.stat().st_size > 1_000_000:
@@ -3020,11 +3266,20 @@ class Plur1busRuntime:
                 proposal = json.loads(path.read_text())
             except (OSError, ValueError):
                 continue
-            if (isinstance(proposal, dict) and proposal.get("agentId") == self.agent_id
-                and proposal.get("scopeKey") == self.scope_key
-                and proposal.get("revision") == proposal_revision(proposal)
-                and proposal_matches_session(self, proposal)):
-                result.append(proposal)
+            if (not isinstance(proposal, dict) or proposal.get("agentId") != self.agent_id
+                    or proposal.get("scopeKey") != self.scope_key or proposal.get("proposalId") != path.stem
+                    or proposal.get("state") not in ("proposed", "prepared", "materialized", "repair_required")
+                    or proposal.get("revision") != proposal_revision(proposal)
+                    or not proposal_matches_session(self, proposal)):
+                continue
+            try:
+                candidate = proposal["candidateSnapshot"]
+                checked = checked_candidate(self, table, candidate, proposal["incomingSnapshot"])
+                if (checked and candidate.get("id") == proposal.get("candidateId")
+                        and checked[1] == proposal.get("candidateSensitivity")):
+                    result.append(proposal)
+            except (ValueError, TypeError, KeyError) as exc:
+                LOGGER.debug("Rejected invalid merge proposal (%s)", type(exc).__name__)
         return result
 
     def repair_merge_proposal(self, proposal_id: str, *, approved_revision: str | None = None) -> bool:
@@ -3037,8 +3292,11 @@ class Plur1busRuntime:
         """Explicit crash-safe merge apply; source is retired only last."""
         from .durable_merge import (
             stable_replacement_id, valid_time_marker, combined_window, proposal_matches_session, proposal_revision,
+            source_snapshot,
         )
-        from .store_session import same_store_session
+        from .merge_policy import is_synthesis
+        from .sensitivity import SENSITIVITY_LEVELS, classify_sensitivity
+        from .store_session import same_store_session, source_level
         proposal_id = safe_memory_id(proposal_id)
         if not isinstance(approved_revision, str) or not approved_revision:
             return False
@@ -3069,10 +3327,13 @@ class Plur1busRuntime:
         expected_id = stable_replacement_id(self.agent_id, candidate_id, str(incoming.get("content") or ""))
         expected_lineage = [candidate_id, valid_time_marker(snapshot)]
         merged_text = str(snapshot.get("content") or "") + "\n" + str(incoming.get("content") or "")
+        sensitivity = proposal.get("candidateSensitivity")
         if (snapshot.get("id") != candidate_id or replacement_id != expected_id
             or proposal.get("mergedFrom") != expected_lineage or proposal.get("mergedText") != merged_text
-            or has_disjoint_validity_windows(snapshot, incoming)):
+            or len(merged_text) > 12_000 or sensitivity not in ("banal", "personal")
+            or classify_sensitivity(merged_text) == "confidential" or has_disjoint_validity_windows(snapshot, incoming)):
             return False
+        replacement_level = max(sensitivity, classify_sensitivity(merged_text), key=SENSITIVITY_LEVELS.index)
         start, end = combined_window(snapshot, incoming)
         expiry = normalize_timestamp(snapshot.get("expiresAt"))
 
@@ -3091,6 +3352,7 @@ class Plur1busRuntime:
             except (TypeError, ValueError):
                 return False
             return (isinstance(lineage, list) and lineage == expected_lineage
+                and is_synthesis(row) and row.get("type") == "observation"
                 and row.get("status") == "active" and row.get("content") == merged_text
                 and normalize_validity_window(row.get("validFrom"), row.get("validUntil")) == (start, end)
                 and normalize_timestamp(row.get("expiresAt")) == expiry)
@@ -3104,17 +3366,20 @@ class Plur1busRuntime:
             if len(rows) != 1 or not same_store_session(self, incoming, rows[0]):
                 return False
             row = rows[0]
-            if retired:
-                return (row.get("status") == "deleted"
-                        and self._same_correction_source(snapshot, {**row, "status": "active"}))
-            return self._same_correction_source(snapshot, row) and self._eligible_merge_source(row)
+            if row.get("status") != ("deleted" if retired else "active"):
+                return False
+            return (source_snapshot({**row, "status": "active"}) == source_snapshot(snapshot)
+                    and (retired or source_level(self, row) == sensitivity))
+
+        def materialized(rows):
+            return replacement_matches(rows) and source_level(self, rows[0]) == replacement_level
 
         rows = read(candidate_id)
         existing = read(replacement_id)
         if proposal["state"] == "applied":
-            return replacement_matches(existing) and source_matches(rows, retired=True)
+            return materialized(existing) and source_matches(rows, retired=True)
         # Recovery after source retirement but before proposal acknowledgement.
-        if proposal["state"] == "materialized" and replacement_matches(existing) and source_matches(rows, retired=True):
+        if proposal["state"] == "materialized" and materialized(existing) and source_matches(rows, retired=True):
             proposal["state"] = "applied"
             persist_proposal(path, proposal)
             return True
@@ -3128,10 +3393,10 @@ class Plur1busRuntime:
                 return False
             from .materialization_repair import repair_materialization
             table, _ = self._table(create=False)
-            report = repair_materialization(self._domain, existing[0], table)
+            report = repair_materialization(self._domain, {**existing[0], "_mergeSensitivity": replacement_level}, table)
             if not report.get("complete"):
                 return False
-            if not replacement_matches(read(replacement_id)) or not source_matches(read(candidate_id)):
+            if not materialized(read(replacement_id)) or not source_matches(read(candidate_id)):
                 return conflict()
             # Repair never archives the source. A separate approved apply is
             # required, and repeats source/lineage checks after this boundary.
@@ -3151,17 +3416,21 @@ class Plur1busRuntime:
             persist_proposal(path, proposal)
             stored = self._remember(merged_text, str(incoming.get("sessionId") or ""), "merge",
                 valid_from=start, valid_until=end, expires_at=expiry,
-                record_id=replacement_id, merged_from=expected_lineage)
+                record_id=replacement_id, merged_from=expected_lineage, merge_sensitivity=replacement_level)
             if stored != replacement_id:
                 return False
             proposal["state"] = "materialized"
             persist_proposal(path, proposal)
         replacement = read(replacement_id)
-        if not replacement_matches(replacement) or not self._eligible_merge_source(replacement[0]):
+        if not replacement_matches(replacement) or not proposal_matches_session(self, proposal):
             return conflict()
-        if not source_matches(read(candidate_id)):
-            if replacement_matches(read(replacement_id)):
+        current = read(candidate_id)
+        if not source_matches(current):
+            if (not existing and len(current) == 1 and current[0].get("status") == "active"
+                    and replacement_matches(read(replacement_id))):
                 self._abandon_correction_replacement(replacement_id, "merge_source_revalidation_failed")
+            return conflict()
+        if not materialized(replacement) or not source_matches(read(candidate_id)):
             return conflict()
         if not self.forget(candidate_id):
             return False

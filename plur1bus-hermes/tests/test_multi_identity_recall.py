@@ -47,12 +47,18 @@ def stores(tmp_path, monkeypatch):
             seed._embedding.embed = lambda *_args, **_kwargs: [1.0]
             seed._domain.on_memory = lambda *_args, **_kwargs: None
             seed._remember(f'Memory belonging to the {namespace} scope.', 'old-session', 'user')
-            table, _ = seed._table(create=False)
-            card, = table.search().limit(1).to_list()
-            table.add([{**card, 'id': str(uuid4()), 'scopeKey': 'unrelated',
-                        'content': 'Foreign secret must stay hidden.'}])
         finally:
             seed.shutdown()
+        other = binding_from_scope('a', {'scopeType': 'user', 'platform': 'cli', 'userId': 'other'})
+        foreign = Plur1busRuntime(tmp_path, {**config, 'embedding': {'dimensions': 1}}, 'a', scope=other.as_dict())
+        try:
+            foreign._embedding.embed = lambda *_args, **_kwargs: [1.0]
+            foreign._domain.on_memory = lambda *_args, **_kwargs: None
+            assert foreign._remember('Foreign secret must stay hidden.', 'other-session', 'user')
+            table, _ = foreign._table(create=False)
+            assert {row['scopeKey'] for row in table.to_arrow().to_pylist()} == {scope.scope_key, other.scope_key}
+        finally:
+            foreign.shutdown()
         plan = plan_staged_reembed(tmp_path, 'a', config)
         apply_staged_reembed(plan, tmp_path, 'a', config, backend_factory=StagedEncoder)
         activate_staged_generation(plan, tmp_path, 'a', config, approved_plan_id=plan['planId'])

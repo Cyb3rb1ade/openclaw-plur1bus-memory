@@ -15,6 +15,7 @@ import hmac
 import heapq
 import json
 import math
+import re
 from pathlib import Path
 import sqlite3
 import struct
@@ -29,8 +30,8 @@ from .validation import resolve_inside, safe_agent_id, safe_memory_id, Validatio
 _DAY = 86_400_000
 _FIELDS = {
     "status": set(), "list": {"limit"}, "search": {"query", "limit"}, "upload": {"data", "label"},
-    "delete": {"id", "confirm"}, "purge": {"confirm"}, "reembed": {"confirm"},
-    "rollback": {"confirm"}, "discard": {"confirm"},
+    "delete": {"id", "confirm"}, "purge": {"confirm"}, "reembed": {"confirm", "step", "resume"},
+    "rollback": {"confirm"}, "discard": {"confirm"}, "cancel-rebuild": {"confirm", "resume"},
 }
 
 
@@ -261,8 +262,18 @@ class MediaSpace:
         if verb in ("delete", "purge"):
             row_id = safe_memory_id(params.get("id")) if verb == "delete" else None
             return self.store.remove(now, now + _DAY * self.config["storage"]["archiveRetentionDays"], row_id=row_id)
+        if verb == "cancel-rebuild":
+            token = params.get("resume")
+            if not isinstance(token, str) or not re.fullmatch("[0-9a-f]{32}", token):
+                raise ValidationError("Invalid media rebuild identifier")
+            return self.store.cancel_rebuild(now, token)
         if verb == "reembed":
-            return self.store.reembed(now, self._rebuild)
+            step = params.get("step", False)
+            resume = params.get("resume")
+            if (type(step) is not bool or ("resume" in params and
+                    (not step or not isinstance(resume, str) or not re.fullmatch("[0-9a-f]{32}", resume)))):
+                raise ValidationError("Invalid media rebuild step")
+            return self.store.reembed(now, self._rebuild, step=step, resume=resume)
         return self.store.retire_generation(now, rollback=verb == "rollback")
 
 

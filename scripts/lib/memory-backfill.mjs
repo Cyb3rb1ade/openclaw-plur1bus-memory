@@ -228,4 +228,3 @@ export async function mergeDataWithFullSchema(table, schema, patchesById, fields
   }
   return new Table(schema, batches);
 }
-

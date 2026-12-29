@@ -21,7 +21,7 @@ from plur1bus_hermes import retrieval_operations as retrieval_ops
 from plur1bus_hermes.operator_status import browse_runtime_memories, read_operator_status
 from plur1bus_hermes.retrieval_admin import active_profile_name, active_runtime_view as _active_runtime_view
 from plur1bus_hermes.runtime import Plur1busRuntime
-from plur1bus_hermes.skill_workshop import SkillWorkshop
+from plur1bus_hermes.skill_workshop import SkillWorkshop, review_projection
 
 
 def _require_profile_binding(request: Request) -> None:
@@ -52,6 +52,7 @@ def get_status() -> dict[str, Any]:
 
 
 class _WorkshopAction(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
     proposal_id: str
     revision: str
 
@@ -147,7 +148,7 @@ def _settings_actor(request, verb=None):
 
 class _MediaRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    verb: str = Field(pattern="^(status|list|search|upload|delete|purge|reembed|rollback|discard|start|prepare|calibrate)$")
+    verb: str = Field(pattern="^(status|list|search|upload|delete|purge|reembed|cancel-rebuild|rollback|discard|start|prepare|calibrate)$")
     payload: dict = Field(default_factory=dict, max_length=4)
 
 
@@ -376,12 +377,7 @@ def _review(workshop: SkillWorkshop, proposal_id: str, revision: str) -> dict[st
         raise HTTPException(status_code=404, detail="proposal_unavailable") from error
     if proposal.get("revision") != revision:
         raise HTTPException(status_code=409, detail="proposal_revision_stale")
-    # No source-memory content, paths, or credentials are sent to the browser.
-    return {
-        key: proposal.get(key)
-        for key in ("id", "skillName", "title", "description", "instructions", "evidence", "status", "revision",
-                    "benefit", "confidence", "category", "createdAt", "activationPartial", "evidencePromotion")
-    }
+    return review_projection(proposal)
 
 
 class _ObsidianAction(BaseModel):
@@ -401,7 +397,7 @@ def obsidian_preview(request: Request) -> dict[str, Any]:
             plan = plan_obsidian_sync(runtime)
             nonce = _issue_nonce(actor=actor, context=_route_context(runtime, view), verb="obsidian-sync",
                                  proposal_id="workspace", revision=plan["revision"])
-        return {"files": plan["files"], "revision": plan["revision"], "nonce": nonce,
+        return {"files": plan["files"], "unreadable": plan.get("unreadable", 0), "revision": plan["revision"], "nonce": nonce,
                 "agentId": plan["agentId"], "mode": plan["mode"], "expiresInSeconds": _NONCE_TTL_SECONDS,
                 "warning": "Append-only import. Source notes and existing memories are not overwritten. Changed notes create new observations."}
     except (ValueError, OSError) as error:
@@ -436,25 +432,28 @@ def desktop_obsidian_sync(action: _ObsidianAction, request: Request) -> dict[str
 
 
 @router.get("/workshop/proposals")
-def workshop_list() -> dict[str, Any]:
-    """List metadata for proposals in the server-selected scope only."""
-    with _runtime_lease() as (runtime, _view):
-        return {"proposals": SkillWorkshop(runtime).list(hermes_home=_view.hermes_home)}
+def workshop_list(request: Request) -> dict[str, Any]:
+    """Expose the server-selected profile and resolved agent alongside eligible proposals."""
+    _actor(request, read_only=True)
+    if set(request.query_params) - {"expectedProfile"}:
+        raise HTTPException(status_code=422, detail="unsupported_workshop_parameter")
+    with _runtime_lease() as (runtime, view):
+        return {"profile": str(view.profile), "agentId": str(runtime.agent_id),
+                "proposals": SkillWorkshop(runtime).list(hermes_home=view.hermes_home)}
 
 
 @router.get("/workshop/proposals/{proposal_id}")
-def workshop_inspect(proposal_id: str) -> dict[str, Any]:
+def workshop_inspect(proposal_id: str, request: Request) -> dict[str, Any]:
     """Return the safe review projection for one proposal in this scope."""
+    _actor(request, read_only=True)
+    if set(request.query_params) - {"expectedProfile"}:
+        raise HTTPException(status_code=422, detail="unsupported_workshop_parameter")
     with _runtime_lease() as (runtime, _view):
         try:
             proposal = SkillWorkshop(runtime).inspect(proposal_id)
         except Exception as error:
             raise HTTPException(status_code=404, detail="proposal_unavailable") from error
-        return {
-            key: proposal.get(key)
-            for key in ("id", "skillName", "title", "description", "instructions", "evidence", "status", "revision",
-                        "benefit", "confidence", "category", "createdAt", "activationPartial", "evidencePromotion")
-        }
+        return review_projection(proposal)
 
 
 @router.get("/workshop/approve/preview/{proposal_id}")
@@ -472,6 +471,8 @@ def workshop_publish_preview(proposal_id: str, revision: str, request: Request) 
     actor = _actor(request)
     with _runtime_lease() as (runtime, view):
         review = _review(SkillWorkshop(runtime), proposal_id, revision)
+        if review.get("publishable") is False:
+            raise HTTPException(status_code=409, detail="private_skill_required")
         nonce = _issue_nonce(actor=actor, context=_route_context(runtime, view), verb="publish",
                              proposal_id=proposal_id, revision=revision)
     return {
@@ -504,7 +505,7 @@ def _commit_workshop_action(action: _WorkshopAction, actor: str, nonce: str, ver
         except Exception as error:
             # Do not expose local paths, evidence, or backend details.
             raise HTTPException(status_code=409, detail="workshop_action_rejected") from error
-    return result
+    return {key: value for key, value in result.items() if key not in {"archivePath", "nativeSkill"}}
 
 
 @router.post("/desktop/workshop/{verb}")

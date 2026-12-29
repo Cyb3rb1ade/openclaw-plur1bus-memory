@@ -12,7 +12,7 @@ from .generation import _reject_symlink_components, _validate_complete, activate
 from .operator_cli import runtime_view
 from .retrieval_admin import (config_path, context_revision, embedding_migration_plan, prepare_embedding,
                               public_config, save_empty_embedding, save_reranker, stage_embedding, validate_target)
-from .reembed_staged import _source_snapshot, validate_staged_reembed
+from .reembed_staged import validate_staged_reembed
 from .validation import ValidationError, safe_agent_id
 
 
@@ -80,24 +80,10 @@ def execute(home: Path, profile: str, kind: str, target: dict, action: str = "pl
     if kind == "reranker":
         return save_reranker(view, plan["target"], plan["revision"])
     if plan["migration"] is not None:
-        migration = plan["migration"]
-        backups = view.data_dir / "state" / view.agent_id / "retrieval-backups"
-        _reject_symlink_components(view.data_dir.absolute(), backups, message="unsafe backup root")
-        verified_backup = False
-        for backup in sorted(backups.glob(migration["planId"] + "-*")):
-            _reject_symlink_components(view.data_dir.absolute(), backup / "snapshot.json", message="unsafe backup")
-            metadata = json.loads((backup / "snapshot.json").read_text(encoding="utf-8")) if (backup / "snapshot.json").is_file() else {}
-            if metadata.get("complete") is True and metadata.get("plan") == migration:
-                for entry in (backup / "database").rglob("*"):
-                    _reject_symlink_components(view.data_dir.absolute(), entry, message="unsafe database backup")
-                _rows, version, fingerprint = _source_snapshot(backup / "database", None)
-                if version == migration["sourceVersion"] and fingerprint == migration["sourceFingerprint"]:
-                    verified_backup = True
-                    break
-        if not verified_backup:
-            raise ValidationError("a verified source backup is required; run the installer stage step first")
+        from .retrieval_backup import require_verified_backup
         # This API obtains exclusive runtime/writer/stage leases and compares all
         # non-vector record fields immediately before/after pointer publication.
         return activate_staged_generation(plan["migration"], view.data_dir, view.agent_id, config,
-                                          approved_plan_id=plan["migration"]["planId"])
+                                          approved_plan_id=plan["migration"]["planId"],
+                                          verify_backup=lambda: require_verified_backup(view, plan["migration"]))
     return save_empty_embedding(view, plan["target"], plan["revision"], backup_key=plan["confirmation"])

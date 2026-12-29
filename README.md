@@ -14,11 +14,11 @@ Obsidian vault for browsing and review.
 2.27 or newer), macOS on Apple silicon, and Windows x64 and arm64.
 See the [OpenClaw compatibility contract](docs/compatibility-openclaw.md).
 
-**PLUR1BUS 7.29.2-hermes.1 — Hermes port**
+**PLUR1BUS 7.29.7-hermes.0 — Hermes port**
 
-Python distributions: **7.29.2.post1**. This port includes the complete
-[OpenClaw 7.29.2 source](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/tree/b892946fde292af99568eb754d06526d80d9b352)
-and the native Hermes payload. See the [7.29.2 feature coverage](docs/audits/hermes-7.29.2-coverage.md),
+Python distributions: **7.29.7**. This port includes the complete
+[OpenClaw 7.29.7 source](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/tree/d3b94250389c58a744c1f7700a402b3d23f8b337)
+and the native Hermes payload. See the [7.29.7 feature coverage](docs/audits/hermes-7.29.7-coverage.md),
 the [catalog and Neo retention review](docs/audits/hermes-7.19.3-catalog-review.md),
 the [previous delta and parity review](docs/audits/hermes-7.19.2-delta-review.md)
 and [installation guide](distribution/INSTALLATION.de.md).

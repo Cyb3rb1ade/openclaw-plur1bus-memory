@@ -11,9 +11,16 @@ model and storage controls, a memory browser, and diagnostics.
 
 The catalog source includes the provider and user interface. For chat commands,
 approval delivery and verified scheduled updates, also install PLUR1BUS Controls
-from the matching Hermes installer. Both switches under **Private approvals**
+from the matching Hermes installer. The switches under **Private approvals**
 control delivery. They do not grant access. An unverified caller cannot authorize
 a change. The installer leaves your existing chat allowlists alone.
+
+## Changes in 7.29.7
+
+- Under **Settings → Obsidian** configure the workspace, exclusion patterns, morning and evening times, delivery and review lifetime. Check the delivery choice before enabling a schedule. Private Telegram buttons and verified Discord commands require Controls.
+- The default merge policy compares exact text and author. A semantic merge needs separate opt-in. Existing profile options remain in place.
+- **Models & Storage** in Hermes Desktop shows the conversion plan and progress. An interrupted media rebuild can be resumed or discarded in **Media**. Discarding unfinished work leaves the current files and vectors available.
+- Before upgrading, finish any pending v1 restore. An unfinished v1 re-embedding requires a fresh preview. An already active v1 store remains readable.
 
 ## Setup
 

@@ -1,0 +1,18 @@
+# Hermes 7.29.7 mood, episodes and dreams
+
+Compared with OpenClaw `v7.29.2..d3b94250389c`, including the emotion regressions, turn history, light dream, REM calendar and retry fixes.
+
+## Native behavior
+
+- Capture still binds the original turn IDs, roles and byte ranges to its receipt. Episode affect comes from the human message. Assistant replies remain labeled in the paired summary. Neutral, missing and nonhuman evidence cannot move the baseline. A neutral encoding decision cannot trigger emotional reinforcement. Explicitly configured calendars govern the capture date. Existing UTC admission semantics continue when no timezone was supplied.
+- German and English word forms, short messages, basic negation and emoji share one local assessment. Aware and Accurate avoid the T3 backend. Opted-in T3 validates the result, limits caller wait and falls back locally on timeout. A late worker retains its slot until it exits. Confident non-author attribution suppresses that assessment. Local quote detection remains heuristic.
+- A daily episode pass checks the durable journal across sessions. A late arrival starts a fresh span. Exact evidence revisions keep the episode identity and a content-bound success key. A rotating queue handles up to five attempts and three successes per call. The model runs outside the global writer lock. Coverage hashes survive retention of the derived journals.
+- Light dreams require the existing opt-in. Three distinct human turns from the same route and sender suffice across sessions. Retries preserve the admitted batch, back off and stop after five attempts. Exhausted turn hashes remain separate from successes. Later material can still progress. Legacy unlinked summaries are limited to installations without a turn journal or a named profile or topic.
+- Scheduled REM uses the previous local Monday-to-Monday interval and ISO week, including old unpadded week keys. Each route has independent progress. Selection checks source time, current lifecycle and available metadata sensitivity before the synthesis limit. The manual command still examines active cards across dates. A reproducible identity protects diary, report and echo writes when a later step fails.
+- Daily conversation work can run before the first memory card. The private scheduler discovers Telegram routes from verified journal bindings under the matching profile. Review jobs keep their own cadence. Shared reports carry counts and status. Raw profile text stays local. A private diary may use a fixed heading selected from an explicit style line in `SOUL.md` or its legacy spelling.
+
+## Evidence and limits
+
+`test_episode_mood_7297.py` and `test_episode_dreams_7297.py` passed 47 tests and 36 subtests in an isolated environment. They include real LanceDB tables, interleaved accounts, 34 sessions, DST boundaries, interrupted writes, model failures and an empty-store scheduler fixture. A broader selection passed 496 tests and 211 subtests. One optional cron integration and two Windows-only checks were skipped. No live provider or messenger was used.
+
+Hermes keeps deterministic token associations for REM. It has no OpenClaw vector-pattern model, weekly pattern merger or direct group-episode vault exporter in this path. The scheduled pass scans at most 4,096 source rows per call and resumes unfinished pages within the same week. Automatic discovery here covers the verified Telegram owner and the local agent. Explicitly scoped calls retain their own permissions. Full conversation-history grouping still reads the eligible journal. The admission receipt and derived files are separate commits, so model work interrupted before a durable result can be retried.

@@ -6,7 +6,7 @@
   const json = function (path, options) { return SDK.fetchJSON(base + path, options || {}); };
   const german = window.document?.documentElement?.lang?.toLowerCase().startsWith("de");
   const label = (english, deutsch) => german ? deutsch : english;
-  const field = function (label, value) { return React.createElement("div", { className: "pb-field", key: label }, React.createElement("dt", null, label), React.createElement("dd", null, value == null || value === "" ? "Not available" : String(value))); };
+  const field = function (title, value) { return React.createElement("div", { className: "pb-field", key: title }, React.createElement("dt", null, title), React.createElement("dd", null, value == null || value === "" ? label("Not available", "Nicht verfügbar") : String(value))); };
   function jumpTo(event, id) {
     const section = event.currentTarget.closest(".pb-page")?.querySelector("#" + id);
     if (!section) return;
@@ -16,30 +16,30 @@
 
   function HealthPanel({ health }) {
     const llm = health?.llm, failures = llm?.failures;
-    const title = { ready: "No repeated failures detected", degraded: "Repeated failures detected", unavailable: "Status unavailable" };
+    const title = { ready: label("No repeated failures detected", "Keine wiederholten Fehler erkannt"), degraded: label("Repeated failures detected", "Mehrere Aufrufe sind fehlgeschlagen"), unavailable: label("Status unavailable", "Status nicht verfügbar") };
     if (!Array.isArray(failures)) return React.createElement("section", { className: "pb-health" },
-      React.createElement("h2", null, "LLM calls"), React.createElement("p", { role: "status" },
-        "Status unknown. This backend does not provide health watch data."));
+      React.createElement("h2", null, label("LLM calls", "Modellaufrufe")), React.createElement("p", { role: "status" },
+        label("Status unknown. This backend does not provide health watch data.", "Status unbekannt. Dieses Backend liefert keine Daten zur Modellüberwachung.")));
     return React.createElement("section", { className: "pb-health" },
-      React.createElement("h2", null, "LLM calls"),
+      React.createElement("h2", null, label("LLM calls", "Modellaufrufe")),
       failures.length ? React.createElement(React.Fragment, null,
         React.createElement("p", { role: "status", className: llm.state === "degraded" ? "pb-warning" : "" },
-          (title[llm.state] || "Failures recorded") + " · internal model calls in the last " + (health?.windowHours || 24) + " hours."),
+          (title[llm.state] || label("Failures recorded", "Fehler gemeldet")) + label(" · internal model calls in the last ", " · interne Modellaufrufe in den letzten ") + (health?.windowHours || 24) + label(" hours.", " Stunden.")),
         React.createElement("ul", null, failures.map((row, index) => React.createElement("li", { key: row.feature + row.hint + index },
-          React.createElement("strong", null, (Number.isSafeInteger(row.count) ? row.count : "—") + " failed calls"),
-          React.createElement("p", null, row.hint === "authority-expired" ? "Profile authority ended during the request." : "The model call failed."),
-          React.createElement("small", null, row.feature + " · " + (row.errorClass || "Error class unknown")))))) :
-        React.createElement("p", { role: "status" }, (title[llm.state] || "No failures reported") + " · no failures in the last " + (health?.windowHours || 24) + " hours."));
+          React.createElement("strong", null, (Number.isSafeInteger(row.count) ? row.count : "—") + label(" failed calls", " fehlgeschlagene Aufrufe")),
+          React.createElement("p", null, row.hint === "authority-expired" ? label("Profile authority ended during the request.", "Die Profilfreigabe ist während der Anfrage abgelaufen.") : label("The model call failed.", "Der Modellaufruf ist fehlgeschlagen.")),
+          React.createElement("small", null, row.feature + " · " + (row.errorClass || label("Error class unknown", "Unbekannte Fehlerklasse"))))))) :
+        React.createElement("p", { role: "status" }, (title[llm.state] || label("No failures reported", "Keine Fehler gemeldet")) + label(" · no failures in the last ", " · keine Fehler in den letzten ") + (health?.windowHours || 24) + label(" hours.", " Stunden.")));
   }
 
-  function ObsidianPanel() {
+  function ObsidianPanel({ counts } = {}) {
     const r = React.useState(null), review = r[0], setReview = r[1];
     const b = React.useState(false), busy = b[0], setBusy = b[1];
     const n = React.useState(""), notice = n[0], setNotice = n[1];
     async function preview() {
       setBusy(true); setReview(null); setNotice("");
       try { setReview(await json("/obsidian/preview")); }
-      catch (_error) { setNotice("Workspace cannot be reviewed. Check source size and backend version."); }
+      catch (_error) { setNotice(label("Workspace cannot be reviewed. Check source size and backend version.", "Prüfung nicht möglich. Prüfe die Dateigröße und die Version des Backends.")); }
       finally { setBusy(false); }
     }
     async function confirm() {
@@ -48,38 +48,139 @@
       try {
         const result = await json("/obsidian/sync", { method: "POST", headers: { "Content-Type": "application/json", "X-Plur1bus-Confirm": "obsidian-sync" },
           body: JSON.stringify({ revision: review.revision, nonce: review.nonce, confirmation: "obsidian-sync" }) });
-        setNotice(result.files + " notes imported. Original files unchanged.");
-      } catch (_error) { setNotice("Import not fully confirmed. Review again; stored chunks are not duplicated."); }
+        setNotice(result.files + label(" notes imported. Original files unchanged.", " Notizen importiert. Die Originaldateien bleiben unverändert."));
+      } catch (_error) { setNotice(label("Import not fully confirmed. Review again; stored chunks are not duplicated.", "Der Import wurde nicht vollständig bestätigt. Prüfe erneut. Bereits gespeicherte Abschnitte bleiben erhalten.")); }
       finally { setBusy(false); setReview(null); }
     }
-    return React.createElement("section", { className: "pb-workshop", id: "pb-vault", tabIndex: -1 }, React.createElement("h2", null, "Obsidian & Workspace"),
-      React.createElement("p", null, "Review changed Markdown in this agent's configured workspace. Import appends observations; it never overwrites source files or existing memories."),
-      React.createElement("button", { disabled: busy, onClick: preview }, "Review changed notes"),
+    return React.createElement("section", { className: "pb-workshop", id: "pb-vault", tabIndex: -1 }, React.createElement("h2", null, tr("Obsidian & Workspace", "Obsidian und Arbeitsbereich")),
+      h(VaultHealth, { counts }),
+      React.createElement("p", null, label("Review changed Markdown in this agent's configured workspace. Import appends observations; it never overwrites source files or existing memories.", "Prüfe geänderte Markdown-Notizen im Arbeitsbereich dieses Agenten. Beim Import kommen Beobachtungen hinzu. Quelldateien und bisherige Erinnerungen bleiben unverändert.")),
+      React.createElement("button", { disabled: busy, onClick: preview }, label("Review changed notes", "Geänderte Notizen prüfen")),
       notice ? React.createElement("p", { role: "status" }, notice) : null,
       review ? React.createElement("div", { className: "pb-review" }, React.createElement("p", null, "Agent: " + review.agentId),
+        unreadableHint(review),
         React.createElement("ul", null, review.files.map(file => React.createElement("li", { key: file.path }, file.path + " · " + file.sha256.slice(0, 12)))),
-        React.createElement("p", null, "Read the listed source notes before confirming. Changed revisions require a new review."),
-        React.createElement("button", { disabled: busy, onClick: () => setReview(null) }, "Cancel"),
-        React.createElement("button", { disabled: busy || !review.files.length, onClick: confirm }, "Import reviewed notes")) : null);
+        React.createElement("p", null, label("Read the listed source notes before confirming. Changed revisions require a new review.", "Lies die aufgeführten Notizen vor dem Bestätigen. Änderungen erfordern eine neue Prüfung.")),
+        React.createElement("button", { disabled: busy, onClick: () => setReview(null) }, label("Cancel", "Abbrechen")),
+        React.createElement("button", { disabled: busy || !review.files.length, onClick: confirm }, label("Import reviewed notes", "Geprüfte Notizen importieren"))) : null);
   }
 
   const h = React.createElement, tr = label;
 
-function ValueEditor({ setting, busy, preview }) {
-  const [draft, setDraft] = React.useState(String(setting.value));
-  const value = Number(draft);
-  const valid = setting.editor === "text" ? draft.length <= 128 : /^\d+$/.test(draft) && Number.isSafeInteger(value) && value >= setting.minimum && value <= setting.maximum;
-  return h('div', { className: 'pb-number' },
-    setting.editor === 'text' ? h('input', { type: 'text', id: 'pb-' + setting.id, maxLength: 128,
-      autoComplete: 'off', value: draft, placeholder: setting.placeholder, disabled: busy,
-      'aria-describedby': 'pb-help-' + setting.id, onChange: event => setDraft(event.target.value) }) :
-    h('input', { type: 'number', min: setting.minimum, max: setting.maximum, step: 1, value: draft,
-      id: 'pb-' + setting.id, 'aria-describedby': 'pb-help-' + setting.id, 'aria-invalid': !valid, disabled: busy,
-      onChange: event => setDraft(event.target.value) }),
-    setting.editor === 'text' ? null : h('small', null, (setting.suggestion ? tr('Suggested · ', 'Vorschlag · ') : '') +
+function matchingWorkshop(status, result) {
+  if (!status || !Array.isArray(result?.proposals)) return false;
+  // Legacy versions return proposals only. New responses carry both identities.
+  return ['profile', 'agentId'].every(field => !Object.hasOwn(result, field)
+    || (typeof result[field] === 'string' && result[field] === status[field]));
+}
+
+function canPublishSkill(proposal) {
+  return proposal.publishable !== false && (!Object.hasOwn(proposal, 'scopeType') || proposal.scopeType === 'agent-private');
+}
+
+function workshopScope(proposal) {
+  return proposal.scopeType === 'workspace' ? tr('Workspace', 'Arbeitsbereich')
+    : proposal.scopeType === 'agent-private' ? tr('Private', 'Privat') : tr('Active scope', 'Aktiver Bereich');
+}
+
+function credentialLabel(value) {
+  const labels = {
+    disabled: tr('Off', 'Aus'), not_required: tr('Not required', 'Nicht erforderlich'),
+    local_control_token: tr('Local service token', 'Lokaler Dienstschlüssel'),
+    inline_configured: tr('Configured in this profile', 'Im Profil gespeichert'),
+    environment_configured: tr('Profile variable set', 'Profilvariable gesetzt'),
+    default_environment_configured: tr('Default variable set', 'Standardvariable gesetzt'),
+    environment_missing: tr('Key missing', 'Schlüssel fehlt'),
+    local_default: tr('Local default', 'Lokaler Standard'),
+  };
+  return labels[value] || tr('Unavailable', 'Nicht verfügbar');
+}
+
+function VaultHealth({ counts }) {
+  if (!counts) return null;
+  const items = [['ready', tr('Managed', 'Verwaltet')], ['missing', tr('Not created yet', 'Noch nicht erstellt')],
+    ['legacyReady', tr('Ready to upgrade', 'Übernahme möglich')], ['conflicts', tr('Local edits', 'Eigene Änderungen')],
+    ['unreadable', tr('Unreadable', 'Nicht lesbar')]];
+  return h('div', { className: 'pb-vault-health' },
+    h('h3', null, tr('Obsidian views', 'Obsidian-Ansichten')),
+    h('dl', null, ...items.map(([id, title]) => h('div', { key: id },
+      h('dt', null, title), h('dd', null, Number.isSafeInteger(counts[id]) && counts[id] >= 0 ? counts[id] : '—')))),
+    counts.legacyReady > 0 ? h('p', null, tr('Verified earlier views are backed up before the next update.',
+      'Erkannte Altversionen werden vor der nächsten Aktualisierung gesichert.')) : null,
+    counts.conflicts > 0 || counts.unreadable > 0 ? h('p', { role: 'status' },
+      tr('Edited or unreadable views are left untouched. Check the vault before retrying.',
+         'Geänderte oder nicht lesbare Ansichten bleiben erhalten. Prüfe den Ordner vor dem nächsten Versuch.')) : null);
+}
+
+function unreadableHint(review) {
+  return review?.unreadable > 0 ? h('p', { role: 'status' },
+    tr('Unreadable notes excluded from this preview', 'Nicht lesbare Notizen in dieser Vorschau ausgelassen') + ' · ' + review.unreadable) : null;
+}
+
+function ValueEditor({ setting, busy, preview, drafts, invalidate }) {
+  const saved = String(setting.value);
+  const pending = drafts?.get(setting.id);
+  const [draft, setDraft] = React.useState(pending?.value ?? saved);
+  const lines = setting.editor === 'lines', text = lines || setting.editor === 'text';
+  const maxLength = lines ? Math.min(setting.maxLength || 25700, 25700) : Math.min(setting.maxLength || 128, 128);
+  const value = lines ? draft.replace(/\n$/, '') : text ? draft : Number(draft);
+  const conflict = Boolean(pending && pending.original !== saved && value !== setting.value);
+  const valid = text ? draft.length <= maxLength && (!lines || draft === '' ||
+      (value && value.split('\n').length <= 100 && value.split('\n').every(pattern => pattern && pattern.trim() === pattern))) :
+    /^\d+$/.test(draft) && Number.isSafeInteger(value) && value >= setting.minimum && value <= setting.maximum;
+  function change(next) {
+    invalidate?.(setting.id);
+    if (next === saved) drafts?.delete(setting.id);
+    else drafts?.set(setting.id, { original: pending?.original ?? saved, value: next });
+    setDraft(next);
+  }
+  const props = { id: 'pb-' + setting.id, disabled: busy, value: draft,
+    'aria-describedby': 'pb-help-' + setting.id, 'aria-invalid': !valid || conflict,
+    onChange: event => change(event.target.value) };
+  return h('div', { className: 'pb-number' + (lines ? ' pb-patterns' : '') },
+    lines ? h('textarea', { ...props, rows: 4, maxLength, autoComplete: 'off', spellCheck: false, placeholder: setting.placeholder }) :
+    text ? h('input', { ...props, type: 'text', maxLength, autoComplete: 'off', placeholder: setting.placeholder }) :
+    h('input', { ...props, type: 'number', min: setting.minimum, max: setting.maximum, step: 1 }),
+    text ? null : h('small', null, (setting.suggestion ? tr('Suggested · ', 'Vorschlag · ') : '') +
       setting.minimum.toLocaleString() + ' – ' + setting.maximum.toLocaleString()),
-    h('button', { type: 'button', disabled: busy || !valid || (!setting.suggestion && value === setting.value),
-      onClick: () => preview(setting.id, setting.editor === 'text' ? draft : value) }, tr('Review', 'Prüfen')));
+    lines && !valid ? h('small', { role: 'alert' }, tr('Use up to 100 lines without blank lines or surrounding spaces.',
+      'Bis zu 100 Zeilen ohne Leerzeilen oder Leerzeichen am Rand.')) : null,
+    conflict ? h('small', { role: 'alert' }, tr('Changed elsewhere. Reset this field before editing again.',
+      'Der gespeicherte Wert hat sich geändert. Setze dieses Feld vor der nächsten Änderung zurück.')) : null,
+    h('button', { type: 'button', disabled: busy || conflict || !valid || (!setting.suggestion && value === setting.value),
+      onClick: () => preview(setting.id, value) }, tr('Review', 'Prüfen')),
+    draft !== saved ? h('button', { type: 'button', disabled: busy, onClick: () => change(saved) },
+      tr('Reset', 'Zurücksetzen')) : null);
+}
+
+// Revisions cover the whole document. A save in another row must not replace the focused input.
+function editProps(context, setting, drafts, review, setReview) {
+  return { key: JSON.stringify([context.profile, context.agentId, setting.id, setting.value]),
+    drafts: drafts.current, invalidate: id => { if (review?.identifier === id) setReview(null); } };
+}
+
+function matchesSettingQuery(field, groupHelp, query) {
+  return !query || [field.label, field.id, field.description, field.group, groupHelp?.[field.group],
+    ...Object.values(field.choiceLabels || {})].some(value => String(value || '').toLocaleLowerCase().includes(query));
+}
+
+function decisionLabel(decision) {
+  const route = decision?.route || decision?.provider;
+  const unavailable = tr('Unavailable', 'Nicht verfügbar');
+  if (decision?.reason === 'off') return tr('Off', 'Aus');
+  const reasons = new Map([
+    ['busy', tr('Busy', 'Ausgelastet')], ['no-credential', tr('Key missing', 'Schlüssel fehlt')],
+    ['timeout', tr('Timed out', 'Zeitlimit erreicht')], ['budget', tr('Budget reached', 'Budget erreicht')],
+    ['invalid-config', tr('Check configuration', 'Konfiguration prüfen')],
+    ['invalid-model', tr('Check model', 'Modell prüfen')],
+    ['local-not-ready', tr('Local service not ready', 'Lokaler Dienst noch nicht bereit')],
+    ['egress-blocked', tr('External requests blocked', 'Externe Anfragen gesperrt')],
+    ['breaker-open', tr('Temporarily paused', 'Vorübergehend pausiert')],
+    ['route-too-slow', tr('Too slow for this task', 'Für diese Aufgabe zu langsam')],
+    ['unsupported-use', tr('Not supported for this task', 'Für diese Aufgabe nicht verfügbar')],
+  ]);
+  const state = decision?.available ? tr('Configured', 'Eingerichtet') : reasons.get(decision?.reason) || unavailable;
+  return [...new Set([route === 'off' ? '' : route, decision?.host, state].filter(Boolean))].join(' · ');
 }
 
 function mediaServiceHint(state) {
@@ -106,6 +207,14 @@ function mediaServiceHint(state) {
   }
 }
 
+function storageSize(bytes) {
+  if (!Number.isSafeInteger(bytes) || bytes < 0) return tr('Unavailable', 'Nicht verfügbar');
+  let unit = 0;
+  while (bytes >= 1024 && unit < 4) { bytes /= 1024; unit++; }
+  return new Intl.NumberFormat(tr('en', 'de'), { maximumFractionDigits: 2 }).format(bytes)
+    + ' ' + ['B', 'KiB', 'MiB', 'GiB', 'TiB'][unit];
+}
+
 function MediaPanel({ call, openSettings, onCalibrated }) {
   const [report, setReport] = React.useState(null);
   const [rows, setRows] = React.useState([]);
@@ -116,8 +225,12 @@ function MediaPanel({ call, openSettings, onCalibrated }) {
   const [busy, setBusy] = React.useState(false);
   const [message, setMessage] = React.useState('');
   const mounted = React.useRef(false);
+  const epoch = React.useRef(0), stopAfterFile = React.useRef(false);
+  const [rebuilding, setRebuilding] = React.useState(false);
+  const [pausing, setPausing] = React.useState(false);
   const names = { delete: tr('Archive file', 'Datei archivieren'), purge: tr('Clean up expired items', 'Abgelaufene Einträge bereinigen'),
-    reembed: tr('Rebuild vectors', 'Vektoren neu berechnen'), rollback: tr('Restore previous vectors', 'Vorige Vektoren wiederherstellen'),
+    reembed: report?.rebuild ? tr('Resume rebuild', 'Umrechnung fortsetzen') : tr('Rebuild vectors', 'Vektoren neu berechnen'), rollback: tr('Restore previous vectors', 'Vorige Vektoren wiederherstellen'),
+    'cancel-rebuild': tr('Discard unfinished rebuild', 'Unfertige Umrechnung verwerfen'),
     discard: tr('Delete previous vectors permanently', 'Vorige Vektoren endgültig löschen') };
   function resetSelection() {
     setPending(null);
@@ -125,19 +238,47 @@ function MediaPanel({ call, openSettings, onCalibrated }) {
   }
   async function run(verb, payload = {}) {
     if (!mounted.current || busy) return;
+    const runId = ++epoch.current;
+    const current = () => mounted.current && epoch.current === runId;
     setBusy(true);
     resetSelection();
     try {
       if (verb === 'upload') {
         if (!file || file.size < 1 || file.size > 12582912) throw new Error('invalid size');
         const buffer = new Uint8Array(await file.arrayBuffer());
-        if (!mounted.current) return;
+        if (!current()) return;
         let raw = '';
         for (let i = 0; i < buffer.length; i += 8192) raw += String.fromCharCode(...buffer.subarray(i, i + 8192));
         payload = { data: btoa(raw), label: file.name.slice(0, 200) };
       }
-      const result = await call(verb, payload);
-      if (!mounted.current) return;
+      let result;
+      if (verb === 'reembed') {
+        stopAfterFile.current = false;
+        setRebuilding(true); setPausing(false);
+        let resume = report.rebuild?.resume, previous = Infinity;
+        while (current()) {
+          result = await call(verb, { confirm: true, step: true, ...(resume ? { resume } : {}) });
+          if (!current()) return;
+          if (!result?.progress) {
+            if (!result?.service && !Number.isSafeInteger(result?.reembedded)) throw new Error('No media rebuild receipt');
+            break;
+          }
+          const { done, total } = result.progress;
+          if (!/^[0-9a-f]{32}$/.test(result.resume) || (resume && resume !== result.resume)
+              || !Number.isSafeInteger(done) || !Number.isSafeInteger(total)
+              || done < 0 || total <= done || total - done >= previous) throw new Error('Invalid media rebuild progress');
+          resume = result.resume;
+          previous = total - done;
+          setReport({ ...report, rebuild: result });
+          if (stopAfterFile.current) {
+            setMessage(tr('Paused. Finished files will be reused.', 'Pausiert. Fertige Dateien bleiben erhalten.'));
+            return;
+          }
+        }
+      } else {
+        result = await call(verb, payload);
+      }
+      if (!current()) return;
       if (verb !== 'status' && result?.service && Object.keys(result).length === 1) {
         setReport({ ...report, service: result.service });
         if (verb !== 'start' && verb !== 'prepare') setMessage(tr(
@@ -145,6 +286,7 @@ function MediaPanel({ call, openSettings, onCalibrated }) {
           'Aktion noch offen. Aktualisiere, sobald der Dienst bereit ist, und versuche es erneut.'));
         return;
       }
+      if (verb === 'cancel-rebuild' && !Number.isSafeInteger(result?.cancelled)) throw new Error('Missing discard receipt');
       if (verb === 'start' || verb === 'prepare') throw new Error('Missing service status');
       if (verb === 'calibrate') {
         if (payload.confirm) {
@@ -172,31 +314,34 @@ function MediaPanel({ call, openSettings, onCalibrated }) {
         return;
       }
       const status = verb === 'status' ? result : await call('status', {});
-      if (!mounted.current) return;
+      if (!current()) return;
       setReport(status);
       setSearched('');
       setRows([]);
       if (status.enabled && status.rows) {
         const recent = await call('list', { limit: 10 });
-        if (!mounted.current) return;
+        if (!current()) return;
         setRows(recent.rows);
       }
       if (verb !== 'status') setMessage(result.shadow ? tr('File checked. Nothing stored.', 'Datei geprüft. Nichts gespeichert.')
         : result.duplicate ? tr('Already in this library.', 'Bereits in diesem Medienraum.') : tr('Done.', 'Erledigt.'));
     } catch {
-      if (mounted.current) setMessage(verb === 'calibrate'
+      if (current()) setMessage(verb === 'reembed'
+        ? tr('Rebuild could not be confirmed. Refresh to see saved progress before resuming.',
+             'Umrechnung nicht bestätigt. Aktualisiere vor dem Fortsetzen, um den gespeicherten Stand zu sehen.')
+        : verb === 'calibrate'
         ? tr('Could not confirm the thresholds. Refresh, search and review the match again.',
           'Die Schwellen konnten nicht bestätigt werden. Aktualisiere, suche und prüfe den Treffer erneut.')
         : tr('Could not complete the action. Check profile permissions, limits and the local LiteRT-LM service.',
         'Aktion fehlgeschlagen. Profilrechte, Grenzwerte und lokalen LiteRT-LM-Dienst prüfen.'));
     } finally {
-      if (mounted.current) setBusy(false);
+      if (current()) { setBusy(false); setRebuilding(false); setPausing(false); }
     }
   }
   React.useEffect(() => {
     mounted.current = true;
     void run('status');
-    return () => { mounted.current = false; };
+    return () => { mounted.current = false; epoch.current++; };
   }, []);
   const cancel = h('button', { type: 'button', onClick: resetSelection }, tr('Cancel', 'Abbrechen'));
   function calibrationReview({ row, query, estimate }) {
@@ -240,9 +385,21 @@ function MediaPanel({ call, openSettings, onCalibrated }) {
         h('div', { className: 'pb-actions' }, cancel, h('button', { type: 'button', disabled: busy,
           onClick: () => run('prepare', { confirm: true }) }, tr('Download and set up', 'Herunterladen und einrichten')))) : null,
       h('dl', { className: 'pb-media-grid' }, field(tr('Images', 'Bilder'), report.images), field('Audio', report.audio),
-        field(tr('Storage', 'Speicher'), (report.bytes / 1048576).toFixed(2) + ' MiB'),
+        field(tr('Storage', 'Speicher'), storageSize(report.bytes)),
         field(tr('Archived', 'Archiviert'), report.archived), field(tr('Expired', 'Abgelaufen'), report.expired)),
       report.needsReembed ? h('p', { role: 'alert' }, tr('The model changed. Rebuild vectors before searching.', 'Modell geändert. Vor der Suche Vektoren neu berechnen.')) : null,
+      report.rebuild || rebuilding ? h('div', { className: 'pb-rebuild' },
+        h('strong', null, rebuilding ? tr('Rebuilding media vectors', 'Medienvektoren werden berechnet') :
+          tr('Unfinished rebuild', 'Unterbrochene Umrechnung')),
+        report.rebuild ? h('p', { role: 'status' },
+          report.rebuild.progress.done + ' / ' + report.rebuild.progress.total + ' · ' +
+          tr('Files processed', 'Dateien bearbeitet'),
+          h('progress', { value: report.rebuild.progress.done, max: report.rebuild.progress.total,
+            'aria-label': tr('Files processed', 'Dateien bearbeitet') })) : null,
+        rebuilding ? h('button', { type: 'button', disabled: pausing, onClick: () => {
+          stopAfterFile.current = true; setPausing(true);
+        } }, pausing ? tr('Pausing after this file…', 'Pausiert nach dieser Datei…') : tr('Pause after this file', 'Nach dieser Datei pausieren'))
+          : h('div', { className: 'pb-actions' }, action('reembed'), action('cancel-rebuild'))) : null,
       report.mode !== 'off' ? h('div', { className: 'pb-actions' },
         h('input', { type: 'file', disabled: busy, accept: '.jpg,.jpeg,.png,.wav', 'aria-label': tr('Select JPEG, PNG or WAV', 'JPEG, PNG oder WAV wählen'),
           onChange: e => { resetSelection(); setFile(e.target.files?.[0] || null); } }),
@@ -266,11 +423,17 @@ function MediaPanel({ call, openSettings, onCalibrated }) {
         pending?.verb === 'calibrate' && pending.row.id === row.id ? calibrationReview(pending) : null))),
       !rows.length && !busy ? h('p', null, tr('No results.', 'Keine Treffer.')) : null,
       h('details', null, h('summary', null, tr('Storage and recovery', 'Speicher und Wiederherstellung')),
-        h('div', { className: 'pb-actions' }, action('purge'), action('reembed'), report.canRollback ? action('rollback') : null, report.hasPrevious ? action('discard') : null)),
+        h('div', { className: 'pb-actions' }, action('purge'), report.rebuild || report.hasPrevious || rebuilding ? null : action('reembed'), report.canRollback ? action('rollback') : null, report.hasPrevious ? action('discard') : null)),
       pending && names[pending.verb] ? h('div', { className: 'pb-review', role: 'alert' },
         h('p', null, names[pending.verb] + ' · ' + (pending.row?.label || pending.row?.id || tr('Current profile', 'Aktuelles Profil'))),
+        pending.verb === 'cancel-rebuild' ? h('p', null, tr(
+          'Removes progress for this unfinished rebuild. Current files and vectors stay available.',
+          'Entfernt die Zwischenergebnisse dieses Laufs. Die aktuellen Dateien und Vektoren bleiben erhalten.')) : null,
+        pending.verb === 'reembed' ? h('p', null, tr('Current vectors stay in use until all remaining files are verified. You can pause after each file.',
+          'Die aktuellen Vektoren bleiben bis zur Prüfung aller übrigen Dateien erhalten. Du kannst nach jeder Datei pausieren.')) : null,
         cancel,
-        h('button', { type: 'button', onClick: () => run(pending.verb, { confirm: true, ...(pending.row ? { id: pending.row.id } : {}) }) },
+        h('button', { type: 'button', onClick: () => run(pending.verb, { confirm: true,
+          ...(pending.verb === 'cancel-rebuild' ? { resume: report.rebuild.resume } : {}), ...(pending.row ? { id: pending.row.id } : {}) }) },
           tr('Confirm', 'Bestätigen'))) : null) : null);
 }
 
@@ -359,15 +522,20 @@ function mediaFormatHint(identifier, value, fields) {
     ' · ' + missing.map(item => item.label || item.id).join(', ') : '';
 }
 
-  function SettingsPanel({ mediaRequest = 0 } = {}) {
+  function SettingsPanel({ mediaRequest = 0, settingsEpoch = 0 } = {}) {
     const [data, setData] = React.useState(null), [review, setReview] = React.useState(null), [search, setSearch] = React.useState("");
     const [notice, setNotice] = React.useState(""), [busy, setBusy] = React.useState(false);
     const [noticeField, setNoticeField] = React.useState(null);
+    const drafts = React.useRef(new Map());
+    const reads = React.useRef(0);
     async function load() {
+      const seq = ++reads.current;
+      setReview(null); setBusy(true);
       try {
         const latest = await json(german ? "/settings?language=de" : "/settings");
+        if (seq !== reads.current) return;
         if (data && (latest.profile !== data.profile || latest.agentId !== data.agentId)) {
-          setData(null);
+          drafts.current.clear(); setData(null);
           setNotice(tr("The profile changed. The new value could not be confirmed. Reload the page.",
             "Das Profil hat gewechselt. Der neue Wert konnte nicht bestätigt werden. Lade die Seite erneut."));
           return;
@@ -375,13 +543,14 @@ function mediaFormatHint(identifier, value, fields) {
         setData(latest);
         return latest;
       }
-      catch (_error) { setNotice(tr("Settings unavailable for this authenticated profile.", "Die Einstellungen für dieses Profil konnten nicht geladen werden.")); }
+      catch (_error) { if (seq === reads.current) setNotice(tr("Settings unavailable for this authenticated profile.", "Die Einstellungen für dieses Profil konnten nicht geladen werden.")); }
+      finally { if (seq === reads.current) setBusy(false); }
     }
-    React.useEffect(function () { load(); }, []);
+    React.useEffect(function () { void load(); return () => { reads.current++; }; }, [settingsEpoch]);
     React.useEffect(() => { if (mediaRequest) setSearch('mediaSpace.'); }, [mediaRequest]);
     async function preview(identifier, value) {
       if (!data || data.readOnly || busy) return;
-      setNoticeField(identifier.startsWith('mediaSpace.') ? identifier : null);
+      setNoticeField(identifier);
       const hint = mediaFormatHint(identifier, value, data.settings);
       if (hint) { setReview(null); setNotice(hint); return; }
       setBusy(true); setReview(null); setNotice("");
@@ -405,18 +574,17 @@ function mediaFormatHint(identifier, value, fields) {
         if (!result?.saved || !settingConfirmed(data, latest, review)) {
           setNotice(tr("The new value could not be confirmed after reloading.", "Der neue Wert konnte beim Neuladen nicht bestätigt werden."));
         } else if (result.restartRequired === false) {
+          drafts.current.delete(review.identifier);
           setNotice(tr("Saved. Applies on the next recall or capture.", "Gespeichert. Gilt beim nächsten Abruf oder Speichern."));
         } else {
+          drafts.current.delete(review.identifier);
           setNotice(tr("Saved. Restart the Hermes gateway to activate these changes.", "Gespeichert. Starte das Hermes-Gateway neu, damit die Änderungen wirksam werden."));
         }
       } catch (_error) { setNotice(tr("Save rejected. Review the setting again.", "Speichern abgelehnt. Prüfe die Einstellung erneut.")); }
       finally { setReview(null); setBusy(false); }
     }
-    const matchesSetting = setting => {
-      const query = search.trim().toLocaleLowerCase();
-      return !query || [setting.label, setting.id, setting.description, setting.group, data.groupHelp?.[setting.group]]
-        .some(value => String(value || "").toLocaleLowerCase().includes(query));
-    };
+    const query = search.trim().toLocaleLowerCase();
+    const matchesSetting = setting => matchesSettingQuery(setting, data.groupHelp, query);
     const disabled = busy || Boolean(data?.readOnly);
     const visible = (data?.settings || []).filter(matchesSetting);
     const groups = [...new Set(visible.map(setting => setting.group || "Features"))];
@@ -425,12 +593,13 @@ function mediaFormatHint(identifier, value, fields) {
         "aria-describedby": "pb-help-" + setting.id + (groupHint ? " " + groupHint : "") };
       if (setting.editor === "switch" && typeof setting.value === "boolean") {
         return h("div", { className: "pb-toggle" },
-          setting.value ? tr("On", "An") : tr("Off", "Aus"),
+          setting.effectiveValue === false && setting.value ? (setting.pausedReason === "vault" ? tr("Check vault", "Vault prüfen")
+            : tr("Paused by level", "Durch Stufe pausiert")) : setting.value ? tr("On", "An") : tr("Off", "Aus"),
           h("input", { ...attributes, type: "checkbox", role: "switch", checked: setting.value,
             onChange: event => preview(setting.id, event.target.checked) }));
       }
-      if (setting.editor === "text" || (Number.isInteger(setting.minimum) && (setting.suggestion || setting.choices?.length === 0))) {
-        return h(ValueEditor, { key: data.revision, setting, busy: disabled, preview });
+      if (['text', 'lines'].includes(setting.editor) || (Number.isInteger(setting.minimum) && (setting.suggestion || setting.choices?.length === 0))) {
+        return h(ValueEditor, { ...editProps(data, setting, drafts, review, setReview), setting, busy: disabled, preview });
       }
       if (Number.isInteger(setting.minimum)) return h("div", null,
         h("output", { htmlFor: attributes.id }, new Intl.NumberFormat().format(setting.value) + (setting.unit ? " " + setting.unit : "")),
@@ -459,6 +628,10 @@ function mediaFormatHint(identifier, value, fields) {
       h("label", { className: "pb-search" }, tr("Search settings", "Einstellungen suchen"),
         h("input", { type: "search", value: search, placeholder: tr("Name, description, or setting ID", "Name, Beschreibung oder Einstellungs-ID"),
           onChange: event => setSearch(event.target.value), "aria-label": tr("Search settings", "Einstellungen suchen") })),
+      h("div", { className: "pb-number" },
+        h("button", { type: "button", disabled: busy, onClick: () => { setNotice(''); setNoticeField(null); void load(); } },
+          busy ? tr("Loading…", "Lädt…") : tr("Reload settings", "Werte neu laden")),
+        search ? h("button", { type: "button", onClick: () => setSearch("") }, tr("Clear search", "Suche löschen")) : null),
       notice && !visible.some(item => item.id === noticeField) ? h("p", { role: "status" }, notice) : null,
       groups.map((group, index) => {
         const hint = data.groupHelp?.[group], hintId = hint ? "pb-group-" + index : "";
@@ -490,82 +663,131 @@ function mediaFormatHint(identifier, value, fields) {
     const [settingsEpoch, setSettingsEpoch] = React.useState(0);
     const [mediaRequest, requestMediaSettings] = React.useState(0);
     const Panel = C.Card || "section", Content = C.CardContent || "div", Button = C.Button || "button";
-    const load = React.useCallback(function (completedNotice) {
+    const [reads] = React.useState({ current: 0 });
+    const load = React.useCallback(async function (completedNotice) {
+      const seq = ++reads.current;
       const message = typeof completedNotice === "string" ? completedNotice : "";
-      setLoading(true); setNotice(message);
-      return Promise.all([json("/status"), json("/workshop/proposals")])
-        .then(function (values) { setData(values[0]); setProposals(values[1].proposals || []); })
-        .catch(function () { setData(null); setProposals([]); setNotice((message ? message + " " : "") + "Dashboard data is unavailable."); })
-        .finally(function () { setLoading(false); });
-    }, []);
-    React.useEffect(function () { load(); }, [load]);
-    const preview = React.useCallback(function (verb, proposal) {
+      setLoading(true); setBusy(false); setNotice(message); setReview(null);
+      const [status, workshop] = await Promise.allSettled([
+        Promise.resolve().then(() => json("/status")),
+        Promise.resolve().then(() => json("/workshop/proposals")),
+      ]);
+      if (seq !== reads.current) return;
+      const valid = status.status === 'fulfilled' && status.value?.agentId;
+      const list = valid && workshop.status === 'fulfilled' && matchingWorkshop(status.value, workshop.value);
+      setData(valid ? status.value : null);
+      setProposals(list ? workshop.value.proposals : []);
+      if (!list) setNotice([message, valid
+        ? tr('Workshop overview unavailable.', 'Workshop-Übersicht derzeit nicht verfügbar.')
+        : tr('Dashboard data is unavailable.', 'Dashboard-Daten sind nicht verfügbar.')].filter(Boolean).join(' '));
+      setLoading(false);
+    }, [reads]);
+    React.useEffect(function () { void load(); return () => { reads.current++; }; }, [load, reads]);
+    const preview = React.useCallback(async function (verb, proposal) {
+      if (busy || loading) return;
+      const seq = ++reads.current;
+      setBusy(true); setNotice(""); setReview(null);
+      try {
+        const id = encodeURIComponent(proposal.id);
+        const value = await json(verb === "inspect" ? "/workshop/proposals/" + id
+          : "/workshop/" + verb + "/preview/" + id + "?revision=" + encodeURIComponent(proposal.revision));
+        if (reads.current === seq) setReview({ verb, proposal: verb === "inspect" ? value : value.review,
+          nonce: value.nonce, warning: value.warning || "", seq });
+      } catch (_error) {
+        if (reads.current === seq) setNotice(tr("That proposal can no longer be reviewed. Refresh the list.",
+          "Der Vorschlag ist nicht mehr verfügbar. Aktualisiere die Liste."));
+      } finally {
+        if (reads.current === seq) setBusy(false);
+      }
+    }, [busy, loading, reads]);
+    const confirm = React.useCallback(async function () {
+      if (!review || review.verb === "inspect" || busy || loading || review.seq !== reads.current) return;
+      const seq = ++reads.current;
       setBusy(true); setNotice("");
-      json(verb === "inspect" ? "/workshop/proposals/" + encodeURIComponent(proposal.id) : "/workshop/" + verb + "/preview/" + encodeURIComponent(proposal.id) + "?revision=" + encodeURIComponent(proposal.revision))
-        .then(function (value) { setReview({ verb: verb, proposal: verb === "inspect" ? value : value.review, nonce: value.nonce, warning: value.warning || "" }); })
-        .catch(function () { setNotice("That proposal can no longer be reviewed. Refresh the list."); setReview(null); })
-        .finally(function () { setBusy(false); });
-    }, []);
-    const confirm = React.useCallback(function () {
-      if (!review || review.verb === "inspect") return;
-      setBusy(true); setNotice("");
-      json("/workshop/" + review.verb, { method: "POST", headers: { "Content-Type": "application/json", "X-Plur1bus-Confirm": review.verb, "X-Plur1bus-Action-Nonce": review.nonce }, body: JSON.stringify({ proposal_id: review.proposal.id, revision: review.proposal.revision }) })
-        .then(function (result) { setReview(null); return load(result && result.activationPartial ? "Skill published; evidence confirmation is still incomplete. Review Finish evidence confirmation to retry." : "Workshop action completed."); })
-        .catch(function () { setNotice("Action was rejected. Review again before retrying."); setReview(null); })
-        .finally(function () { setBusy(false); });
-    }, [review, load]);
+      try {
+        const result = await json("/workshop/" + review.verb, { method: "POST", headers: {
+          "Content-Type": "application/json", "X-Plur1bus-Confirm": review.verb, "X-Plur1bus-Action-Nonce": review.nonce },
+          body: JSON.stringify({ proposal_id: review.proposal.id, revision: review.proposal.revision }) });
+        if (reads.current === seq) await load(result?.activationPartial
+          ? tr("Skill published. Evidence confirmation is still incomplete. Choose Finish evidence confirmation to retry.",
+            "Skill veröffentlicht. Die Bestätigung der Belege steht noch aus. Wähle „Belege bestätigen“, um es erneut zu versuchen.")
+          : tr("Workshop action completed.", "Aktion im Workshop abgeschlossen."));
+      } catch (_error) {
+        if (reads.current === seq) {
+          setNotice(tr("Action was rejected. Review again before retrying.", "Aktion abgelehnt. Prüfe den Vorschlag erneut."));
+          setReview(null);
+        }
+      } finally {
+        if (reads.current === seq) setBusy(false);
+      }
+    }, [review, load, busy, loading, reads]);
+    const owner = data?.profile ? JSON.stringify([data.profile, data.agentId]) : data?.agentId;
     const storage = data && data.storage ? data.storage : {}, embedding = data && data.embedding ? data.embedding : {}, configured = Boolean(data && data.configured), reviewed = review && review.proposal;
     const primaryRows = data && data.scopeType === "agent-private" && Array.isArray(data.cards?.byPrimaryAgent)
       ? data.cards.byPrimaryAgent.filter(row => row && row.id === data.agentId) : [];
     return React.createElement("main", { className: "pb-page" },
-      React.createElement("header", { className: "pb-header" }, React.createElement("div", null, React.createElement("h1", null, "Memory status"), React.createElement("p", null, "This view reports the memory partition selected by the dashboard server.")), React.createElement(Button, { onClick: load, disabled: loading || busy }, loading ? "Checking…" : "Refresh")),
+      React.createElement("header", { className: "pb-header" }, React.createElement("div", null, React.createElement("h1", null, label("Memory status", "Speicherstatus")), React.createElement("p", null, label("This view reports the memory partition selected by the dashboard server.", "Diese Ansicht zeigt den vom Dashboard ausgewählten Speicherbereich."))), React.createElement(Button, { onClick: load, disabled: loading || busy }, loading ? label("Checking…", "Prüfung läuft…") : label("Refresh", "Aktualisieren"))),
       data ? React.createElement("nav", { className: "pb-jump", "aria-label": label("Memory pipeline", "Gedächtnis-Pipeline") },
         ...[["pb-features", label("Capture and recall", "Erfassen und erinnern")],
           ["pb-retrieval", label("Embedding and storage", "Embedding und Speicher")],
           ["pb-media", label("Media", "Medien")], ["pb-vault", "Obsidian"], ["pb-workshop", "Skill Workshop"]].map(([id, title]) =>
           React.createElement(Button, { key: id, onClick: event => jumpTo(event, id), type: "button" }, title))) : null,
-      React.createElement("div", { className: "pb-signal " + (configured ? "is-ready" : "is-degraded") }, React.createElement("span", { "aria-hidden": "true" }), configured ? "Memory partition configured" : "Memory partition needs attention"),
+      data ? React.createElement("div", { className: "pb-signal " + (configured ? "is-ready" : "is-degraded") },
+        React.createElement("span", { "aria-hidden": "true" }), configured
+          ? tr("Memory partition configured", "Speicherbereich eingerichtet")
+          : tr("Memory partition needs attention", "Speicherbereich bitte prüfen")) : null,
       notice ? React.createElement(Panel, { className: "pb-error" }, React.createElement(Content, null, notice)) : null,
-      !loading && data ? React.createElement("div", { className: "pb-grid", id: "pb-retrieval", tabIndex: -1 }, React.createElement(Panel, null, React.createElement(Content, null, React.createElement("h2", null, "Active partition"), React.createElement("dl", null, field("Agent", data.agentId), field("Scope", data.scopeType), field("Cards", storage.cards)))), React.createElement(Panel, null, React.createElement(Content, null, React.createElement("h2", null, "Retrieval"), React.createElement("dl", null, field("Embedding provider", embedding.provider), field("Model", embedding.model), field("Dimensions", embedding.dimensions), field("Credentials", embedding.credentials))))) : null,
+      !loading && data ? h("div", { className: "pb-grid", id: "pb-retrieval", tabIndex: -1 },
+        h(Panel, null, h(Content, null, h("h2", null, tr("Active partition", "Aktiver Speicherbereich")),
+          h("dl", null, field("Agent", data.agentId), field(tr("Scope", "Bereich"), data.scopeType),
+            field(tr("Cards", "Karten"), Number.isSafeInteger(storage.cards) && storage.cards >= 0 ? storage.cards : null)))),
+        h(Panel, null, h(Content, null, h("h2", null, "Embeddings"),
+          h("dl", null, field(tr("Provider", "Anbieter"), embedding.provider), field(tr("Model", "Modell"), embedding.model),
+            field(tr("Dimensions", "Dimensionen"), embedding.dimensions), field(tr("Access", "Zugang"), credentialLabel(embedding.credentials))))),
+        h(Panel, null, h(Content, null, h("h2", null, "Reranking"),
+          h("dl", null, field(tr("Provider", "Anbieter"), data.reranker?.provider === 'disabled' ? tr('Off', 'Aus') : data.reranker?.provider),
+            field(tr("Model", "Modell"), data.reranker?.model), field(tr("Access", "Zugang"), credentialLabel(data.reranker?.credentials))),
+          h("p", null, tr("Change providers and dimensions in Hermes Desktop under Models & Storage.",
+            "Anbieter und Dimensionen kannst du in Hermes Desktop unter Modelle & Speicher ändern."))))) : null,
       data ? React.createElement(HealthPanel, { health: data.health }) : null,
       data ? React.createElement(Panel, null, React.createElement(Content, null,
-        React.createElement("h2", null, "Cards by primary agent · active profile"),
-        React.createElement("p", null, "Private cards in this profile. Other profiles and subagents are not scanned."),
-        ...primaryRows.map(row => React.createElement("dl", { key: row.id }, field("Profile", row.profile),
-          field("Agent", row.id), field("Cards", Number.isSafeInteger(row.cards) && row.cards >= 0 ? row.cards : null))),
-        !primaryRows.length ? React.createElement("p", null, "No private primary-agent count available.") : null)) : null,
+        React.createElement("h2", null, label("Cards by primary agent · active profile", "Karten pro Hauptagent · aktives Profil")),
+        React.createElement("p", null, label("Private cards in this profile. Other profiles and subagents are not scanned.", "Private Karten im aktiven Profil. Andere Profile und Unteragenten bleiben außen vor.")),
+        ...primaryRows.map(row => React.createElement("dl", { key: row.id }, field(label("Profile", "Profil"), row.profile),
+          field("Agent", row.id), field(tr("Cards", "Karten"), Number.isSafeInteger(row.cards) && row.cards >= 0 ? row.cards : null))),
+        !primaryRows.length ? React.createElement("p", null, label("No private primary-agent count available.", "Die Kartenanzahl des Hauptagenten ist nicht verfügbar.")) : null)) : null,
       React.createElement(Panel, { className: "pb-workshop", id: "pb-workshop", tabIndex: -1 }, React.createElement(Content, null,
-        React.createElement("h2", null, "Skill Workshop · Mined Skills"),
-        React.createElement("p", null, "Review scoped proposals and applied skills. Withdrawal archives unchanged generated content and preserves manual edits."),
+        React.createElement("h2", null, label("Skill Workshop · Mined Skills", "Skill Workshop · Erkannte Skills")),
+        React.createElement("p", null, label("Review scoped proposals and applied skills. Withdrawal archives unchanged generated content and preserves manual edits.", "Prüfe vorgeschlagene und angewendete Skills in diesem Bereich. Beim Zurückziehen werden unveränderte Inhalte archiviert. Eigene Änderungen bleiben erhalten.")),
         proposals.length ? React.createElement("ul", { className: "pb-proposals" }, proposals.map(function (proposal) {
-          const actions = [["inspect", "View skill"]];
-          if (proposal.status === "pending_review") actions.push(["approve", "Review approval"]);
-          if (proposal.status === "approved" || proposal.activationPartial) actions.push(["publish", proposal.activationPartial ? "Finish evidence confirmation" : "Review publish"]);
-          if (["pending_review", "approved"].includes(proposal.status)) actions.push(["reject", "Decline"]);
-          if (proposal.status === "published") actions.push(["withdraw", "Withdraw"]);
+          const actions = [["inspect", label("View skill", "Skill ansehen")]];
+          if (proposal.status === "pending_review") actions.push(["approve", label("Review approval", "Freigabe prüfen")]);
+          if (canPublishSkill(proposal) && (proposal.status === "approved" || proposal.activationPartial)) actions.push(["publish", proposal.activationPartial ? label("Finish evidence confirmation", "Belege bestätigen") : label("Review publish", "Veröffentlichung prüfen")]);
+          if (!proposal.activationPartial && ["pending_review", "approved"].includes(proposal.status)) actions.push(["reject", label("Decline", "Ablehnen")]);
+          if (proposal.status === "published") actions.push(["withdraw", label("Withdraw", "Zurückziehen")]);
           return React.createElement("li", { key: proposal.id },
-            React.createElement("div", null, React.createElement("strong", null, proposal.title || proposal.skillName || "Untitled proposal"),
-              React.createElement("small", null, String(proposal.status || "") + " · " + String(proposal.category || "workflow") + " · confidence " + String(proposal.confidence ?? "—") + " · evidence " + String(proposal.evidenceCount || 0)),
+            React.createElement("div", null, React.createElement("strong", null, proposal.title || proposal.skillName || label("Untitled proposal", "Vorschlag ohne Titel")),
+              React.createElement("small", null, workshopScope(proposal) + " · " + String(proposal.status || "") + " · " + String(proposal.category || "workflow") + label(" · confidence ", " · Konfidenz ") + String(proposal.confidence ?? "—") + label(" · evidence ", " · Belege ") + String(proposal.evidenceCount || 0)),
               proposal.hostState && proposal.hostState !== "unknown" ? React.createElement("small", null,
                 label("Local skill", "Lokaler Skill") + " · " + proposal.hostState) : null,
               proposal.autoApplyHold ? React.createElement("small", null, label("Manual review required", "Manuelle Prüfung erforderlich")) : null,
               React.createElement("small", null, String(proposal.createdAt || "").slice(0, 10)),
               React.createElement("p", null, String(proposal.benefit || "").slice(0, 500))),
-            ...actions.map(function (action) { return React.createElement(Button, { key: action[0], onClick: function () { preview(action[0], proposal); }, disabled: busy }, action[1]); }));
-        })) : React.createElement("p", { className: "pb-empty" }, "No proposals in this active scope."))),
+            ...actions.map(function (action) { return React.createElement(Button, { key: action[0], onClick: () => preview(action[0], proposal), disabled: busy || loading }, action[1]); }));
+        })) : React.createElement("p", { className: "pb-empty" }, label("No proposals in this active scope.", "Keine Vorschläge im aktiven Bereich.")))),
 
-      reviewed ? React.createElement(Panel, { className: "pb-review" }, React.createElement(Content, null, React.createElement("h2", null, ({ publish: "Review profile-wide publication", approve: "Review approval", reject: "Reject proposal", withdraw: "Withdraw generated skill", inspect: "Mined skill" })[review.verb]), review.warning ? React.createElement("p", { className: "pb-warning" }, review.warning) : null, React.createElement("dl", null, field("Skill", reviewed.skillName), field("Status", reviewed.status), field("Evidence records", Array.isArray(reviewed.evidence) ? reviewed.evidence.length : 0)), React.createElement("h3", null, reviewed.title || "Untitled proposal"), React.createElement("p", null, reviewed.description || "No description"), React.createElement("p", null, reviewed.benefit || ""), React.createElement("pre", { className: "pb-instructions" }, reviewed.instructions || "No instructions"), React.createElement("div", { className: "pb-actions" }, React.createElement(Button, { onClick: function () { setReview(null); }, disabled: busy }, "Cancel"), review.verb !== "inspect" ? React.createElement(Button, { onClick: confirm, disabled: busy }, busy ? "Submitting…" : ({ publish: "Confirm publish", approve: "Confirm approval", reject: "Confirm rejection", withdraw: "Confirm withdrawal" })[review.verb]) : null))) : null,
-      data ? React.createElement(ObsidianPanel) : null,
+      reviewed ? React.createElement(Panel, { className: "pb-review" }, React.createElement(Content, null, React.createElement("h2", null, ({ publish: label("Review profile-wide publication", "Veröffentlichung für das gesamte Profil prüfen"), approve: label("Review approval", "Freigabe prüfen"), reject: label("Reject proposal", "Vorschlag ablehnen"), withdraw: label("Withdraw generated skill", "Erstellten Skill zurückziehen"), inspect: label("Mined skill", "Erkannter Skill") })[review.verb]), review.warning ? React.createElement("p", { className: "pb-warning" }, review.warning) : null, React.createElement("dl", null, field("Skill", reviewed.skillName), field("Status", reviewed.status), field(label("Evidence records", "Belege"), Array.isArray(reviewed.evidence) ? reviewed.evidence.length : 0)), React.createElement("h3", null, reviewed.title || label("Untitled proposal", "Vorschlag ohne Titel")), React.createElement("p", null, reviewed.description || label("No description", "Keine Beschreibung")), React.createElement("p", null, reviewed.benefit || ""), React.createElement("pre", { className: "pb-instructions" }, reviewed.instructions || label("No instructions", "Keine Anleitung")), React.createElement("div", { className: "pb-actions" }, React.createElement(Button, { onClick: function () { setReview(null); }, disabled: busy }, label("Cancel", "Abbrechen")), review.verb !== "inspect" ? React.createElement(Button, { onClick: confirm, disabled: busy }, busy ? label("Submitting…", "Wird übermittelt…") : ({ publish: label("Confirm publish", "Veröffentlichung bestätigen"), approve: label("Confirm approval", "Freigabe bestätigen"), reject: label("Confirm rejection", "Ablehnung bestätigen"), withdraw: label("Confirm withdrawal", "Rücknahme bestätigen") })[review.verb]) : null))) : null,
+      data ? React.createElement(ObsidianPanel, { counts: data.obsidian, key: owner }) : null,
       data ? React.createElement(Panel, null, React.createElement(Content, null,
         React.createElement("h2", null, label("Decision model", "Entscheidungsmodell")),
-        React.createElement("p", null, [data.decision?.route || data.decision?.provider, data.decision?.host, data.decision?.reason].filter(Boolean).join(" · ")),
-        React.createElement(MediaPanel, { key: data.agentId, onCalibrated: () => setSettingsEpoch(n => n + 1),
+        React.createElement("p", null, decisionLabel(data.decision)),
+        React.createElement(MediaPanel, { key: owner, onCalibrated: () => setSettingsEpoch(n => n + 1),
           openSettings: event => { requestMediaSettings(n => n + 1); jumpTo(event, "pb-features"); },
           call: (verb, payload) => json("/media", { method: "POST", headers: {
             "Content-Type": "application/json", "X-Plur1bus-Confirm": "media-" + verb }, body: JSON.stringify({ verb, payload }) }) }))) : null,
-      data ? React.createElement(SettingsPanel, { key: settingsEpoch, mediaRequest }) : null,
-      loading ? React.createElement("p", { className: "pb-loading" }, "Reading active memory status…") : null,
-      React.createElement("footer", { "aria-label": "PLUR1BUS version" }, data?.version ? "PLUR1BUS " + data.version + " · Hermes" : "PLUR1BUS · Version unavailable"));
+      data ? React.createElement(SettingsPanel, { key: owner, mediaRequest, settingsEpoch }) : null,
+      loading ? React.createElement("p", { className: "pb-loading" }, label("Reading active memory status…", "Speicherstatus wird abgerufen…")) : null,
+      React.createElement("footer", { "aria-label": label("PLUR1BUS version", "PLUR1BUS-Version") }, data?.version ? "PLUR1BUS " + data.version + " · Hermes" : label("PLUR1BUS · Version unavailable", "PLUR1BUS · Version nicht verfügbar")));
   }
   registry.register("plur1bus", StatusPage);
 })();
