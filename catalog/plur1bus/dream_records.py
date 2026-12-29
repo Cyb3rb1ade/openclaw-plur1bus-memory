@@ -91,7 +91,7 @@ def read_records(domain, path, selector):
         return []
     entries = []
     partition = partition_key(domain.config, selector.acl_bindings)
-    with path.open(encoding="utf-8") as handle:
+    with path.open(encoding="utf-8", newline="") as handle:
         for line in handle:
             value = json.loads(line)
             if not line.endswith("\n") or not isinstance(value, dict):

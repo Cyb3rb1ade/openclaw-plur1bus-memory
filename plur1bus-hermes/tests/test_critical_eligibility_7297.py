@@ -232,11 +232,12 @@ def test_ttl_can_expire_while_preparing_confirmation(tmp_path, monkeypatch):
     assert table.to_arrow().to_pylist()[0]["confirmed"] is False
 
 
-def test_interrupted_journal_line_is_not_joined_to_next_transition(tmp_path):
+@pytest.mark.parametrize("tail", [b"", b"\r"], ids=["missing-lf", "interrupted-crlf"])
+def test_interrupted_journal_line_is_not_joined_to_next_transition(tmp_path, tail):
     domain, _, (row,) = _fixture(tmp_path, {})
     _append(domain, row, status="pending_review")
     ledger = domain.state_dir / "critical-push.jsonl"
-    data = ledger.read_bytes().rstrip(b"\n")
+    data = ledger.read_bytes().rstrip(b"\r\n") + tail
     ledger.write_bytes(data)
     assert not domain.review_critical(row["id"], "accept")["updated"]
     assert ledger.read_bytes() == data

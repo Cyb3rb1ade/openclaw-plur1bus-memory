@@ -22,16 +22,17 @@ def read_critical_journal(root: Path, path: Path) -> list[dict]:
     """Never skip a damaged decision or notification and retry the preceding state."""
     _reject_symlink_components(root, path, message="unsafe critical journal path")
     try:
-        handle = path.open("r", encoding="utf-8")
+        # Preserve the terminator. Universal translation would turn a torn CRLF into LF.
+        handle = path.open("r", encoding="utf-8", newline="")
     except FileNotFoundError:
         return []
     entries = []
     with handle:
         for line in handle:
-            if not line.strip():
-                continue
             if not line.endswith("\n"):
                 raise ValueError("unfinished critical journal line")
+            if not line.strip():
+                continue
             row = json.loads(line)
             if not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"]:
                 raise ValueError("invalid critical journal entry")

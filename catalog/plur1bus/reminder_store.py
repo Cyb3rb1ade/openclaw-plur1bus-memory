@@ -66,7 +66,7 @@ def proposal_rows(path: Path):
     """A torn terminal event must not turn a closed proposal back into a pending one."""
     if not path.exists():
         return
-    with path.open(encoding="utf-8") as handle:
+    with path.open(encoding="utf-8", newline="") as handle:
         for line in handle:
             entry = json.loads(line)
             if not line.endswith("\n") or not isinstance(entry, dict):
